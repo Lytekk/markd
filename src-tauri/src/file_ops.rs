@@ -248,11 +248,11 @@ fn verify_existing(
 ) -> Result<(), WriteError> {
     existing_metadata(target)?;
     let file = open_document(target, staged_permissions.is_some()).map_err(existing_error)?;
-    verify_handle(file, target, expected, staged_permissions)
+    verify_handle(&file, target, expected, staged_permissions)
 }
 
 fn verify_handle(
-    mut file: fs::File,
+    mut file: &fs::File,
     _target: &Path,
     expected: &[u8],
     staged_permissions: Option<&fs::Permissions>,
@@ -370,14 +370,20 @@ fn publish_write(target: &Path, pending: PendingWrite<'_>) -> Result<(), WriteEr
             permissions,
         } => {
             #[cfg(windows)]
-            if let Some(api) = windows_publish::supported(&temp, target) {
-                return api.replace(target, temp, expected, &permissions, || {});
+            {
+                if let Some(api) = windows_publish::supported(&temp, target) {
+                    return api.replace(target, temp, expected, &permissions, || {});
+                }
+                windows_publish::replace_without_transaction(target, temp, expected, &permissions)?;
             }
             // Portable fallback for shares and volumes without transactions.
             // Keep these adjacent: an external process can still race the
             // final interval on filesystems without a conditional rename.
-            verify_existing(target, expected, Some(&permissions))?;
-            temp.persist(target).map_err(|error| error.error)?;
+            #[cfg(not(windows))]
+            {
+                verify_existing(target, expected, Some(&permissions))?;
+                temp.persist(target).map_err(|error| error.error)?;
+            }
         }
     }
     drop(guard);
@@ -853,6 +859,84 @@ mod tests {
             Err(WriteError::Io(_))
         ));
         assert_eq!(fs::read(&target)?, b"old");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn changed_save_keeps_windows_attributes_and_named_streams() -> Result<(), WriteError> {
+        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+        };
+
+        let dir = tempdir()?;
+        let target = dir.path().join("metadata.md");
+        let name: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
+        let stream = target.with_extension("md:zone-test");
+        let empty = target.with_extension("md:空");
+        let binary = [0, 253, 254, 255].repeat(16385);
+        fs::write(&target, "before")?;
+        fs::write(&stream, &binary)?;
+        fs::write(&empty, b"")?;
+        let mask = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+        // SAFETY: a live, NUL-terminated path inside the disposable directory.
+        assert_ne!(unsafe { SetFileAttributesW(name.as_ptr(), mask) }, 0);
+        let check = |text: &str| {
+            assert_eq!(fs::read_to_string(&target).unwrap(), text);
+            assert_eq!(
+                fs::metadata(&target).unwrap().file_attributes() & mask,
+                mask
+            );
+            assert_eq!(fs::read(&stream).unwrap(), binary);
+            assert!(fs::read(&empty).unwrap().is_empty());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        };
+        check("before");
+        write_atomic(&target, b"before", &existing("before"))?;
+        check("before");
+        write_atomic(&target, b"edited", &existing("before"))?;
+        check("edited");
+        assert!(matches!(
+            write_atomic(&target, b"stale", &existing("before")),
+            Err(WriteError::Conflict)
+        ));
+        check("edited");
+        write_atomic(&target, b"", &existing("edited"))?;
+        check("");
+        // Also force the non-transactional branch on this same NTFS volume.
+        let baseline = existing("");
+        let PendingWrite::Replace {
+            temp,
+            expected,
+            permissions,
+        } = stage_write(&target, b"fallback", &baseline)?
+        else {
+            panic!()
+        };
+        windows_publish::replace_without_transaction(&target, temp, expected, &permissions)?;
+        check("fallback");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_named_stream_aborts_without_losing_the_document() -> Result<(), WriteError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempdir()?;
+        let target = dir.path().join("locked.md");
+        let stream = target.with_extension("md:locked");
+        fs::write(&target, "old")?;
+        fs::write(&stream, "protected")?;
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&stream)?;
+        assert!(write_atomic(&target, b"new", &existing("old")).is_err());
+        drop(locked);
+        assert_eq!(fs::read(&target)?, b"old");
+        assert_eq!(fs::read(&stream)?, b"protected");
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
