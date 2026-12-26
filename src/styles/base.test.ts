@@ -222,6 +222,20 @@ describe("base.css layout", () => {
     }
   });
 
+  test("Source selection paints its own readable text above the syntax layer", () => {
+    const syntax = readFileSync(resolve(process.cwd(), "src/styles/source-syntax.css"), "utf8");
+    const selection = syntax.match(/\.markd-source-textarea\.markd-source-colored::selection\s*\{([^}]*)\}/)?.[1];
+    expect(selection, "missing Source selection colors").toBeDefined();
+    expect(selection).toMatch(/\scolor:\s*var\(--bg-color\)/);
+    expect(selection).toContain("background-color: var(--primary-color)");
+    const nightCss = readFileSync(resolve(process.cwd(), "src/styles/themes/night.css"), "utf8");
+    for (const theme of [dayCss, nightCss]) {
+      expect(contrastRatio(themeHex(theme, "bg-color"), themeHex(theme, "primary-color"))).toBeGreaterThanOrEqual(4.5);
+    }
+    const forced = syntax.slice(syntax.indexOf("@media (forced-colors: active)"));
+    expect(forced).toMatch(/::selection\s*\{[^}]*\scolor:\s*HighlightText;[^}]*background-color:\s*Highlight;/);
+  });
+
   test("the slash menu is a caret-anchored popup with a highlighted selection", () => {
     const menu = ruleBody(".markd-slash-menu");
     expect(menu, "missing `.markd-slash-menu` rule").not.toBeNull();

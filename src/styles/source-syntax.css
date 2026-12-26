@@ -4,6 +4,12 @@
   color: transparent;
   caret-color: var(--text-color);
 }
+/* Selection covers the syntax layer. Paint both colors so selected text
+   stays readable even over a search highlight. */
+.markd-source-textarea.markd-source-colored::selection {
+  color: var(--bg-color);
+  background-color: var(--primary-color);
+}
 .markd-source-backdrop.markd-source-syntax,
 .markd-source-backdrop.markd-source-syntax mark {
   color: var(--text-color);
@@ -43,5 +49,9 @@
 .markd-source-backdrop.markd-source-syntax mark { color: inherit; }
 @media (forced-colors: active) {
   .markd-source-textarea.markd-source-colored { color: CanvasText; caret-color: CanvasText; }
+  .markd-source-textarea.markd-source-colored::selection {
+    color: HighlightText;
+    background-color: Highlight;
+  }
   .markd-source-backdrop.markd-source-syntax { visibility: hidden; }
 }
