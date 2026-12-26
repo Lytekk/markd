@@ -231,6 +231,47 @@
     await mode(true);
     expect(source().value, "draft B", "Save As did not strike text");
 
+    // The bridge can't generate a trusted keypress. Use the DOM button's
+    // activation behavior and dispatch navigation keys at the focused node.
+    const help = Array.from(document.querySelectorAll(".markd-menubar-label"))
+      .find(button => button.textContent === "Help");
+    await press(help, "ArrowDown");
+    const shortcuts = q(".markd-menubar-item");
+    expect(shortcuts?.textContent, "Keyboard Shortcuts", "Help item");
+    expect(document.activeElement, shortcuts, "Help keyboard access");
+    shortcuts.click();
+    await wait(() => q(".markd-shortcuts table"), "shortcut table");
+    const filter = q(".markd-shortcuts input");
+    expect(document.activeElement, filter, "filter focus");
+    await press(filter, "n", mod);
+    expect(active(46), true, "table blocks app shortcuts");
+    await input(filter, "Ctrl+Shift+S");
+    expect(q(".markd-shortcuts tbody th")?.textContent, "Save As", "shortcut lookup");
+    await press(filter, "ArrowDown");
+    expect(document.activeElement?.tagName, "TR", "row focus");
+    await press(document.activeElement, "Escape");
+    expect(document.activeElement, help, "return to Help");
+    expect(source().value, "draft B", "no edit during lookup");
+    source().select();
+    await press(source(), "b", mod);
+    expect(source().value, "**draft B**", "Source bold");
+    await press(source(), "z", mod);
+    expect(source().value, "draft B", "Source undo");
+    await press(source(), "f", mod);
+    await wait(() => q('[placeholder="Find..."]'), "Find shortcut");
+    await input(q('[placeholder="Find..."]'), "draft");
+    expect(q(".markd-find-count").textContent, "1 of 1", "find result");
+    await press(q('[placeholder="Find..."]'), "Escape");
+    expect(!!q(".markd-find-replace"), false, "Escape in Find field");
+    await mode(false);
+    q("#write").editor.commands.selectAll();
+    await press(q("#write"), "i", { ...mod, keyCode: 73 });
+    expect(q("#write em")?.textContent, "draft B", "Rich italic");
+    await press(q("#write"), "z", { ...mod, keyCode: 90 });
+    await wait(() => !dirty(), "undo Rich formatting");
+    await mode(true);
+    expect(source().value, "draft B", "shared undo exact source");
+
     await open(10, "old contents");
     await mode(true);
     await input(source(), "");

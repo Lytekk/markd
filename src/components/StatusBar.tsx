@@ -1,3 +1,4 @@
+import { shortcut } from "@/lib/keyboard-shortcuts";
 import { useState, useEffect, useRef } from "react";
 import type { TextStats } from "@/lib/text-stats";
 
@@ -227,7 +228,7 @@ export function StatusBar({
         <button
           onClick={onToggleSource}
           className={`markd-status-toggle${sourceMode ? " status-btn-active" : ""}`}
-          title="Toggle Source (Ctrl+/)"
+          title={"Toggle Source (" + shortcut("source") + ")"}
           aria-pressed={sourceMode}
           data-status-slot="source"
         >
@@ -289,7 +290,7 @@ export function StatusBar({
         <span
           className="markd-status-zoom"
           style={{ opacity: zoom === 100 ? 0.5 : 0.7 }}
-          title="Zoom level (Ctrl+0 to reset)"
+          title={"Zoom level (" + shortcut("zoomReset") + " to reset)"}
           data-status-slot="zoom"
         >
           {zoom}%

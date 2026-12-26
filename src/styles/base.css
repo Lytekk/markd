@@ -406,8 +406,14 @@ body {
   z-index: 1000;
 }
 
+.markd-menubar-entry { position: relative; }
+
 .markd-menubar-item {
-  position: relative;
+  width: 100%;
+  background: none;
+  border: 0;
+  font: inherit;
+  text-align: left;
   display: grid;
   grid-template-columns: 20px 1fr auto 12px;
   align-items: center;
@@ -416,6 +422,12 @@ body {
   color: var(--text-color);
   cursor: pointer;
   white-space: nowrap;
+}
+
+.markd-menubar-item:focus-visible,
+.markd-menubar-label:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
 }
 
 .markd-menubar-item:hover:not(.disabled) {

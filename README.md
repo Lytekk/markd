@@ -13,7 +13,7 @@ Published publicly because it solves a real problem and a few people asked. If i
 ## Features
 
 - WYSIWYG rendered view with a keyboard-shortcut source-mode toggle (Ctrl+/)
-- File / Edit / View / Help menubar with native shortcuts
+- File / Edit / View / Help menubar with a searchable keyboard reference
 - Multi-tab editing with middle-click close, dirty indicators, Ctrl+T / Ctrl+W / Ctrl+Tab shortcuts, and an overflowing tab strip that follows the active tab
 - Unsaved changes show a dot on the tab (hover swaps it for the close button) that clears when you save — or undo back to the saved state
 - Live word/char counts with +/− deltas from the last successful save — identical in rendered and source modes, and cleared when saved
@@ -26,7 +26,7 @@ Published publicly because it solves a real problem and a few people asked. If i
 - Find + replace (Ctrl+F / Ctrl+H) with regex, whole-word, and case-sensitive toggles — each tab remembers its last search, so reopening the panel picks up where you left off; works in source mode too, with in-text match highlighting, and the panel survives toggling between views
 - F3 / Shift+F3 to find next/previous without reopening the panel; Ctrl+F3 to select word and search (both also work in source mode)
 - Ctrl+R reloads the active tab, Ctrl+Shift+R reloads all tabs, and Ctrl+Shift+S opens Save As
-- Alt+1 / Alt+2 to switch sidebar between Files and Outline tabs
+- Alt+1 / Alt+2 to switch between Recent and Outline
 - Hotkey hint ribbon — hold Ctrl to see toolbar shortcuts, hold Alt to see sidebar shortcuts
 - Autosave for the active named file after 30 seconds without edits
 - Unsaved work is guarded on every exit — closing the window, closing a tab, Close All, and reloading from disk all prompt before anything is discarded
@@ -39,7 +39,6 @@ Published publicly because it solves a real problem and a few people asked. If i
 - Syntax highlighting for fenced code blocks (via [lowlight](https://github.com/wooorm/lowlight)), each with a hover copy button + language badge
 - Mermaid diagrams — fenced ` ```mermaid ` blocks render as live SVG diagrams below the source (lazy-loaded; bad syntax shows an inline error, never a crash)
 - LaTeX math via [KaTeX](https://katex.org) — inline `$x$` and block `$$...$$`; double-click a rendered formula to edit its source
-- Slash menu — type `/` to insert headings, lists, tables, quotes, code blocks, dividers, and math at the caret
 - Customizable text snippets (Ctrl+Space) with `{{date}}`/`{{time}}`/`{{datetime}}` tokens and an add/edit/delete manager
 - Command palette (Ctrl+Shift+P) for quick command access
 - Links — Ctrl+K to add/edit, Ctrl/Cmd-click to open in your system browser
@@ -62,6 +61,8 @@ Rendered edits reuse the original Markdown for unchanged blocks and try to splic
 
 ## Keyboard Shortcuts
 
+Open **Help → Keyboard Shortcuts** or press **Ctrl+Shift+P** and search for **Keyboard Shortcuts**. Filter by action, key or context. Tab into the table, move with the arrow keys, use Home or End to jump, and press Escape to return. The app shows the labels for your platform. This quick reference uses Windows keys.
+
 | Shortcut | Action |
 |----------|--------|
 | Ctrl+N | New file |
@@ -80,21 +81,21 @@ Rendered edits reuse the original Markdown for unchanged blocks and try to splic
 | Ctrl+\\ | Toggle sidebar |
 | Ctrl+F | Find |
 | Ctrl+H | Find and replace |
-| Ctrl+F3 | Find word at cursor |
+| Ctrl+F3 | Find the selection or ASCII word at the caret |
 | F3 / Shift+F3 | Find next / previous |
 | Ctrl+Shift+X | Toggle strikethrough |
 | Ctrl+Shift+P | Command palette |
-| Ctrl+Space | Insert snippet (customizable) |
-| / (in editor) | Slash menu — insert block (heading, list, table, code, math…) |
-| Ctrl+K | Add / edit link |
-| Alt+1 | Sidebar: Files |
-| Alt+2 | Sidebar: Outline |
-| Alt+Up/Down | Reorder section (in outline) |
+| Ctrl+Space | Open snippet picker |
+| Ctrl+K | Add a link or edit a Rich link |
+| Alt+1 | Show Recent |
+| Alt+2 | Show Outline |
+| Alt+Up/Down | Move a section with its Outline heading focused in Rich |
 | Hold Ctrl | Show toolbar shortcut hints |
 | Hold Alt | Show sidebar shortcut hints |
 
 ## Known Issues
 
+- The Rich block menu can stay closed when you type a slash. Use the toolbar or the formatting shortcuts in Help.
 - UNC paths from WSL (`\\wsl.localhost\...`) work for opening markdown files and for the asset protocol that serves relative images, but they can be slow or flaky. Keep files on a local drive if you hit issues.
 - Devtools are enabled in the current release binary. To disable, drop `"devtools"` from the `tauri` dependency's feature list in `src-tauri/Cargo.toml` — keep `"protocol-asset"`, which `assetProtocol.enable` requires; removing it fails the build.
 
@@ -117,7 +118,7 @@ The macOS build is **not Apple-notarized** (no Apple Developer certificate), so 
 
 Known macOS limitations (Markd is primarily developed on Windows):
 - Double-clicking an `.md` file in Finder opens Markd but may not load the file — use **Ctrl+O** inside the app.
-- Custom shortcuts currently use **Ctrl**, not **Cmd** (TipTap's built-in formatting shortcuts respect Cmd).
+- App commands accept Control or Command. Rich formatting uses Command. macOS and input methods can reserve some shortcuts.
 
 ## Build from Source
 

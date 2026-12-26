@@ -1,3 +1,4 @@
+import { shortcut } from "@/lib/keyboard-shortcuts";
 import { useCallback, useEffect, useState, type MouseEvent as ReactMouseEvent } from "react";
 import type { Editor } from "@tiptap/react";
 import type { FileEntry } from "@/lib/file-system";
@@ -138,14 +139,14 @@ export function Sidebar({
             onClick={() => onTabChange("files")}
           >
             Recent
-            {heldModifier === "alt" && <span className="markd-hotkey-hint">Alt+1</span>}
+            {heldModifier === "alt" && <span className="markd-hotkey-hint">{shortcut("files")}</span>}
           </button>
           <button
             className={`markd-sidebar-tab ${activeTab === "outline" ? "active" : ""}`}
             onClick={() => onTabChange("outline")}
           >
             Outline
-            {heldModifier === "alt" && <span className="markd-hotkey-hint">Alt+2</span>}
+            {heldModifier === "alt" && <span className="markd-hotkey-hint">{shortcut("outline")}</span>}
           </button>
         </div>
         <div className="markd-sidebar-actions">

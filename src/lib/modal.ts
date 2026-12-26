@@ -39,6 +39,7 @@ export type ModalRequest =
       title: string;
       message: string;
       buttons: ModalButton[];
+      panel?: "shortcuts";
       tone?: ModalTone;
       /** Optional ownership gate checked immediately before the request renders. */
       isCurrent?: () => boolean;
@@ -109,6 +110,7 @@ export function confirmModal(opts: {
   title: string;
   message: string;
   buttons: ModalButton[];
+  panel?: "shortcuts";
   defaultValue: string;
   tone?: ModalTone;
   policy?: ModalPolicy;
@@ -134,6 +136,7 @@ export function confirmModal(opts: {
       title: opts.title,
       message: opts.message,
       buttons: opts.buttons,
+      panel: opts.panel,
       defaultValue: opts.defaultValue,
       tone: opts.tone,
       isCurrent: opts.isCurrent,
@@ -142,6 +145,17 @@ export function confirmModal(opts: {
         resolve(value);
       },
     });
+  });
+}
+
+/** Share the regular dialog queue, background lock and return focus. */
+export function keyboardShortcutsModal(): void {
+  void confirmModal({
+    title: "Keyboard Shortcuts",
+    message: "Tab to the table. Use ↑ and ↓ to browse, Esc to close.",
+    panel: "shortcuts",
+    buttons: [{ label: "Close", value: "close", variant: "primary" }],
+    defaultValue: "close",
   });
 }
 

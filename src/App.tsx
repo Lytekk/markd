@@ -1,3 +1,4 @@
+import { shortcut, appShortcut } from "@/lib/keyboard-shortcuts";
 import { applySourceCommand, type SourceCommand } from "@/lib/source-commands";
 import type { CommandProps } from "@tiptap/core";
 import { sourceSelectionForSnapshot, renderedStateForSnapshot } from "@/lib/edit-selection";
@@ -74,7 +75,7 @@ import {
   type RestoreFailureCounts,
   type RestoreFailureKind,
 } from "@/lib/restore-failure";
-import { confirmModal, isModalOpen, messageModal, promptModal } from "@/lib/modal";
+import { confirmModal, isModalOpen, keyboardShortcutsModal, messageModal, promptModal } from "@/lib/modal";
 import { normalizeUrl, wordRangeAt } from "@/lib/links";
 import { splitFrontmatter } from "@/lib/frontmatter";
 import {
@@ -138,6 +139,7 @@ export function App() {
   const [heldModifier, setHeldModifier] = useState<"ctrl" | "alt" | null>(null);
   const [findReplaceOpen, setFindReplaceOpen] = useState(false);
   const [findReplaceShowReplace, setFindReplaceShowReplace] = useState(false);
+  const paletteOrigin = useRef<HTMLElement | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [tabSwitcherOpen, setTabSwitcherOpen] = useState(false);
   const [snippetPickerOpen, setSnippetPickerOpen] = useState(false);
@@ -313,11 +315,7 @@ export function App() {
       // editor command but still bubbles to the app's window listener.
       // Shift+S strikes text, Shift+E can fall through to inline code,
       // and physical Ctrl+H on macOS can delete the selection.
-      handleKeyDown: (_view, event) => {
-        if (!(event.ctrlKey || event.metaKey) || event.altKey) return false;
-        const key = event.key.toLowerCase();
-        return key === "h" || (event.shiftKey && (key === "s" || key === "e"));
-      },
+      handleKeyDown: (_view, event) => appShortcut(event) !== null,
       // Keep the caret line comfortably off the viewport edges (a bit of scroll
       // room — thin lines especially) instead of jamming against top/bottom.
       scrollThreshold: 120,
@@ -1917,8 +1915,9 @@ export function App() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isModalOpen()) return;
-      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
-        if (e.key === "F3") {
+      const action = appShortcut(e);
+      if (action !== null) {
+        if (action === "findSelection") {
           e.preventDefault();
           // Ctrl+F3: search the selection / word under the caret — from the
           // textarea in source mode, from the PM doc in rendered mode.
@@ -1959,21 +1958,20 @@ export function App() {
           return;
         }
 
-        const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-        switch (key) {
-          case "s":
+        switch (action) {
+          case "save":
             e.preventDefault();
-            if (e.shiftKey) {
-              // Ctrl+Shift+S: save the active document under a new path.
-              void saveActiveTabAs();
-            } else {
-              void saveActiveTab();
-            }
+            void saveActiveTab();
             break;
-          case "r":
+          case "saveAs":
+            e.preventDefault();
+            void saveActiveTabAs();
+            break;
+          case "reload":
+          case "reloadAll":
             e.preventDefault();
             if (blockedByRename()) break;
-            if (e.shiftKey) {
+            if (action === "reloadAll") {
               // Ctrl+Shift+R: reload all tabs from disk
               void withAutoSavePaused(async () => {
                 if (!(await confirmDiscardForReload(fileTabsRef.current.getTabsSnapshot()))) return;
@@ -2034,67 +2032,64 @@ export function App() {
               }
             }
             break;
-          case "o":
+          case "open":
             e.preventDefault();
             void handleOpenFile();
             break;
-          case "n":
+          case "newTab":
+          case "newFile":
             e.preventDefault();
             handleNewTab();
             break;
-          case "\\":
+          case "sidebar":
             e.preventDefault();
             setSidebarCollapsed((c) => !c);
             break;
-          case "f":
+          case "find":
             e.preventDefault();
             setFindReplaceShowReplace(false);
             setFindReplaceOpen(true);
             window.dispatchEvent(new Event("markd:find-focus"));
             break;
-          case "h":
+          case "replace":
             e.preventDefault();
             setFindReplaceShowReplace(true);
             setFindReplaceOpen(true);
             break;
-          case "/":
+          case "source":
             e.preventDefault();
             handleToggleSource();
             break;
-          case "w":
+          case "closeTab":
             e.preventDefault();
-            if (e.shiftKey) {
-              handleCloseAllTabs();
-            } else {
-              handleCloseTab(fileTabs.activeTabId);
-            }
+            handleCloseTab(fileTabs.activeTabId);
             break;
-          case "Tab":
+          case "closeAll":
             e.preventDefault();
-            cycleTab(e.shiftKey ? -1 : 1);
+            handleCloseAllTabs();
             break;
-          case "t":
+          case "nextTab":
+          case "prevTab":
             e.preventDefault();
-            if (e.shiftKey) {
-              void handleReopenClosedTab();
-            } else {
-              handleNewTab();
-            }
+            cycleTab(action === "prevTab" ? -1 : 1);
             break;
-          case "=":
-          case "+":
+          case "reopen":
+            e.preventDefault();
+            void handleReopenClosedTab();
+            break;
+          case "zoomIn":
             e.preventDefault();
             zoomIn();
             break;
-          case "-":
+          case "zoomOut":
             e.preventDefault();
             zoomOut();
             break;
-          case "0":
+          case "zoomReset":
             e.preventDefault();
             resetZoom();
             break;
-          case " ":
+          case "snippet":
             // Ctrl+Space: snippet picker. Guard IME composition (Ctrl+Space also
             // toggles some input methods) so we don't fight it. Capture the source
             // textarea caret now, before the picker steals focus.
@@ -2106,45 +2101,36 @@ export function App() {
             }
             setSnippetPickerOpen((o) => !o);
             break;
-          case "k":
+          case "link":
             e.preventDefault();
             void handleEditLink();
             break;
-          case "e":
-            // Only Shift opens the switcher. Bare Ctrl+E formats inline code.
-            if (e.shiftKey) {
-              if (fileTabsRef.current.tabs.length <= 1) break;
-              e.preventDefault();
-              setTabSwitcherOpen((o) => !o);
-            }
+          case "switchTab":
+            if (fileTabsRef.current.tabs.length <= 1) break;
+            e.preventDefault();
+            setTabSwitcherOpen((o) => !o);
             break;
-          case "p":
-            // Ctrl+Shift+P only — bare Ctrl+P stays the webview's native print.
-            if (e.shiftKey) {
-              e.preventDefault();
-              setCommandPaletteOpen((o) => !o);
-            }
+          case "palette":
+            e.preventDefault();
+            paletteOrigin.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+            setCommandPaletteOpen((o) => !o);
             break;
+          case "files":
+          case "outline":
+            e.preventDefault();
+            setSidebarTab(action);
+            setSidebarCollapsed(false);
+            break;
+          case "next":
+          case "previous":
+            e.preventDefault();
+            if (action === "previous") searchBackendRef.current?.findPrevious();
+            else searchBackendRef.current?.findNext();
+            break;
+          default:
+            // New app bindings must have a handler before they can be listed.
+            return action satisfies never;
         }
-      }
-
-      if (e.altKey && !e.ctrlKey && !e.metaKey) {
-        if (e.key === "1") {
-          e.preventDefault();
-          setSidebarTab("files");
-          setSidebarCollapsed(false);
-        } else if (e.key === "2") {
-          e.preventDefault();
-          setSidebarTab("outline");
-          setSidebarCollapsed(false);
-        }
-      }
-
-      if (e.key === "F3") {
-        e.preventDefault();
-        const backend = searchBackendRef.current;
-        if (e.shiftKey) backend?.findPrevious();
-        else backend?.findNext();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -2911,7 +2897,7 @@ export function App() {
           <button
             className="markd-tab-sidebar-toggle"
             onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
-            title={`${sidebarCollapsed ? "Show" : "Hide"} Sidebar (Ctrl+\\)`}
+            title={`${sidebarCollapsed ? "Show" : "Hide"} Sidebar (${shortcut("sidebar")})`}
             aria-label="Sidebar"
             aria-controls="markd-sidebar"
             aria-expanded={!sidebarCollapsed}
@@ -3055,32 +3041,38 @@ export function App() {
         open={commandPaletteOpen}
         onClose={() => setCommandPaletteOpen(false)}
         commands={[
-          { id: "new", label: "New File", hint: "Ctrl+N", keywords: "create blank", run: handleNewTab },
-          { id: "new-tab", label: "New Tab", hint: "Ctrl+T", run: handleNewTab },
-          { id: "switch-tab", label: "Switch Tab…", hint: "Ctrl+Shift+E", keywords: "go to file quick open buffer change", run: () => setTabSwitcherOpen(true) },
-          { id: "insert-snippet", label: "Insert Snippet…", hint: "Ctrl+Space", keywords: "template shortcut macro abbreviation typed", run: () => setSnippetPickerOpen(true) },
+          { id: "new", label: "New File", hint: shortcut("newFile"), keywords: "create blank", run: handleNewTab },
+          { id: "new-tab", label: "New Tab", hint: shortcut("newTab"), run: handleNewTab },
+          { id: "switch-tab", label: "Switch Tab…", hint: shortcut("switchTab"), keywords: "go to file quick open buffer change", run: () => setTabSwitcherOpen(true) },
+          { id: "insert-snippet", label: "Insert Snippet…", hint: shortcut("snippet"), keywords: "template shortcut macro abbreviation typed", run: () => setSnippetPickerOpen(true) },
           { id: "manage-snippets", label: "Manage Snippets…", keywords: "customize edit add delete snippet template shortcut", run: () => { setSnippetManagerAdd(false); setSnippetManagerOpen(true); } },
-          { id: "open", label: "Open File…", hint: "Ctrl+O", keywords: "load", run: handleOpenFile },
+          { id: "open", label: "Open File…", hint: shortcut("open"), keywords: "load", run: handleOpenFile },
           { id: "open-folder", label: "Open Folder…", keywords: "directory workspace", run: fileState.handleOpenFolder },
-          { id: "save", label: "Save", hint: "Ctrl+S", run: saveActiveTab },
-          { id: "save-as", label: "Save As…", hint: "Ctrl+Shift+S", run: saveActiveTabAs },
-          { id: "reopen-tab", label: "Reopen Closed Tab", hint: "Ctrl+Shift+T", keywords: "restore", run: handleReopenClosedTab },
-          { id: "close-tab", label: "Close Tab", hint: "Ctrl+W", run: () => handleCloseTab(fileTabs.activeTabId) },
-          { id: "close-all", label: "Close All Tabs", hint: "Ctrl+Shift+W", run: handleCloseAllTabs },
-          { id: "find", label: "Find", hint: "Ctrl+F", keywords: "search", run: () => { setFindReplaceShowReplace(false); setFindReplaceOpen(true); window.dispatchEvent(new Event("markd:find-focus")); } },
-          { id: "replace", label: "Find and Replace", hint: "Ctrl+H", keywords: "search substitute", run: () => { setFindReplaceShowReplace(true); setFindReplaceOpen(true); } },
-          { id: "link", label: "Add / Edit Link", hint: "Ctrl+K", keywords: "url href hyperlink anchor", run: handleEditLink },
-          { id: "toggle-source", label: "Toggle Source / Rendered View", hint: "Ctrl+/", keywords: "markdown raw code", run: handleToggleSource },
+          { id: "save", label: "Save", hint: shortcut("save"), run: saveActiveTab },
+          { id: "save-as", label: "Save As…", hint: shortcut("saveAs"), run: saveActiveTabAs },
+          { id: "reopen-tab", label: "Reopen Closed Tab", hint: shortcut("reopen"), keywords: "restore", run: handleReopenClosedTab },
+          { id: "close-tab", label: "Close Tab", hint: shortcut("closeTab"), run: () => handleCloseTab(fileTabs.activeTabId) },
+          { id: "close-all", label: "Close All Tabs", hint: shortcut("closeAll"), run: handleCloseAllTabs },
+          { id: "find", label: "Find", hint: shortcut("find"), keywords: "search", run: () => { setFindReplaceShowReplace(false); setFindReplaceOpen(true); window.dispatchEvent(new Event("markd:find-focus")); } },
+          { id: "replace", label: "Find and Replace", hint: shortcut("replace"), keywords: "search substitute", run: () => { setFindReplaceShowReplace(true); setFindReplaceOpen(true); } },
+          { id: "link", label: "Add / Edit Link", hint: shortcut("link"), keywords: "url href hyperlink anchor", run: handleEditLink },
+          { id: "toggle-source", label: "Toggle Source / Rendered View", hint: shortcut("source"), keywords: "markdown raw code", run: handleToggleSource },
           { id: "toggle-theme", label: "Toggle Theme (Day / Night)", keywords: "dark light appearance", run: handleThemeToggle },
           { id: "full-width", label: "Toggle Full Width", keywords: "column wide narrow", run: toggleFullWidth },
           { id: "line-numbers", label: "Toggle Line Numbers", keywords: "gutter", run: toggleLineNumbers },
-          { id: "sidebar", label: "Toggle Sidebar", hint: "Ctrl+\\", keywords: "files outline panel", run: () => setSidebarCollapsed((c) => !c) },
+          { id: "sidebar", label: "Toggle Sidebar", hint: shortcut("sidebar"), keywords: "files outline panel", run: () => setSidebarCollapsed((c) => !c) },
           { id: "focus-mode", label: "Toggle Focus Mode", keywords: "zen distraction-free dim", run: () => setFocusMode((f) => !f) },
           { id: "export-html", label: "Export as HTML…", keywords: "save download", run: handleExportHtml },
           { id: "export-pdf", label: "Export as PDF…", keywords: "print save download", run: exportAsPdf },
-          { id: "zoom-in", label: "Zoom In", hint: "Ctrl+=", run: zoomIn },
-          { id: "zoom-out", label: "Zoom Out", hint: "Ctrl+-", run: zoomOut },
-          { id: "zoom-reset", label: "Reset Zoom", hint: "Ctrl+0", run: resetZoom },
+          { id: "zoom-in", label: "Zoom In", hint: shortcut("zoomIn"), run: zoomIn },
+          { id: "zoom-out", label: "Zoom Out", hint: shortcut("zoomOut"), run: zoomOut },
+          { id: "zoom-reset", label: "Reset Zoom", hint: shortcut("zoomReset"), run: resetZoom },
+          { id: "shortcuts", label: "Keyboard Shortcuts", keywords: "help hotkeys keys bindings", run: () => {
+            // The palette input disappears in this commit. Let the dialog
+            // restore the original editor or control instead of that input.
+            paletteOrigin.current?.focus({ preventScroll: true });
+            keyboardShortcutsModal();
+          } },
           ...(editor
             ? [
                 { id: "h1", label: "Heading 1", keywords: "title section", run: () => runEditingCommand("Heading 1", () => { editor.chain().focus().toggleHeading({ level: 1 }).run(); }) },

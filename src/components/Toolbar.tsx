@@ -1,3 +1,4 @@
+import { formatChords, isMac, keyLabel } from "@/lib/keyboard-shortcuts";
 import type { SourceCommand } from "@/lib/source-commands";
 import { useCallback, type ReactNode } from "react";
 import type { Editor } from "@tiptap/react";
@@ -12,20 +13,9 @@ interface ToolbarProps {
 
 interface ToolbarButton {
   label: SourceCommand;
-  shortcut?: string;
   icon: ReactNode;
   action: (editor: Editor) => void;
   isActive?: (editor: Editor) => boolean;
-}
-
-// Shortcut field uses compact symbols (⇧=Shift, ⌥=Alt). Expand for native tooltip display.
-function formatTitle(label: string, shortcut?: string): string {
-  if (!shortcut) return label;
-  let combo: string;
-  if (shortcut.startsWith("⌥")) combo = `Ctrl+Alt+${shortcut.slice(1)}`;
-  else if (shortcut.startsWith("⇧")) combo = `Ctrl+Shift+${shortcut.slice(1)}`;
-  else combo = `Ctrl+${shortcut}`;
-  return `${label} (${combo})`;
 }
 
 /* ── SVG Icons (16x16, currentColor) ─────────────────────────────── */
@@ -131,28 +121,24 @@ const HorizontalRuleIcon = () => (
 const BUTTONS: (ToolbarButton | "separator")[] = [
   {
     label: "Bold",
-    shortcut: "B",
     icon: <BoldIcon />,
     action: (e) => e.chain().focus().toggleBold().run(),
     isActive: (e) => e.isActive("bold"),
   },
   {
     label: "Italic",
-    shortcut: "I",
     icon: <ItalicIcon />,
     action: (e) => e.chain().focus().toggleItalic().run(),
     isActive: (e) => e.isActive("italic"),
   },
   {
     label: "Strikethrough",
-    shortcut: "⇧X",
     icon: <StrikethroughIcon />,
     action: (e) => e.chain().focus().toggleStrike().run(),
     isActive: (e) => e.isActive("strike"),
   },
   {
     label: "Code",
-    shortcut: "E",
     icon: <CodeIcon />,
     action: (e) => e.chain().focus().toggleCode().run(),
     isActive: (e) => e.isActive("code"),
@@ -160,21 +146,18 @@ const BUTTONS: (ToolbarButton | "separator")[] = [
   "separator",
   {
     label: "Heading 1",
-    shortcut: "⌥1",
     icon: <H1Icon />,
     action: (e) => e.chain().focus().toggleHeading({ level: 1 }).run(),
     isActive: (e) => e.isActive("heading", { level: 1 }),
   },
   {
     label: "Heading 2",
-    shortcut: "⌥2",
     icon: <H2Icon />,
     action: (e) => e.chain().focus().toggleHeading({ level: 2 }).run(),
     isActive: (e) => e.isActive("heading", { level: 2 }),
   },
   {
     label: "Heading 3",
-    shortcut: "⌥3",
     icon: <H3Icon />,
     action: (e) => e.chain().focus().toggleHeading({ level: 3 }).run(),
     isActive: (e) => e.isActive("heading", { level: 3 }),
@@ -182,21 +165,18 @@ const BUTTONS: (ToolbarButton | "separator")[] = [
   "separator",
   {
     label: "Bullet List",
-    shortcut: "⇧8",
     icon: <BulletListIcon />,
     action: (e) => e.chain().focus().toggleBulletList().run(),
     isActive: (e) => e.isActive("bulletList"),
   },
   {
     label: "Ordered List",
-    shortcut: "⇧7",
     icon: <OrderedListIcon />,
     action: (e) => e.chain().focus().toggleOrderedList().run(),
     isActive: (e) => e.isActive("orderedList"),
   },
   {
     label: "Task List",
-    shortcut: "⇧9",
     icon: <TaskListIcon />,
     action: (e) => e.chain().focus().toggleTaskList().run(),
     isActive: (e) => e.isActive("taskList"),
@@ -204,14 +184,12 @@ const BUTTONS: (ToolbarButton | "separator")[] = [
   "separator",
   {
     label: "Blockquote",
-    shortcut: "⇧B",
     icon: <BlockquoteIcon />,
     action: (e) => e.chain().focus().toggleBlockquote().run(),
     isActive: (e) => e.isActive("blockquote"),
   },
   {
     label: "Code Block",
-    shortcut: "⌥C",
     icon: <CodeBlockIcon />,
     action: (e) => e.chain().focus().toggleCodeBlock().run(),
     isActive: (e) => e.isActive("codeBlock"),
@@ -241,19 +219,21 @@ export function Toolbar({ editor, heldModifier, disabled = false, onSourceComman
         if (btn === "separator") {
           return <div key={i} className="separator" />;
         }
+        const chord = (formatChords as Partial<Record<SourceCommand, string>>)[btn.label];
+        const title = chord ? btn.label + " (" + keyLabel(chord) + ")" : btn.label;
         const active = !disabled && !onSourceCommand && (btn.isActive?.(editor) ?? false);
         return (
           <button
             key={btn.label}
-            title={disabled ? `${btn.label} — rendered mode only` : formatTitle(btn.label, btn.shortcut)}
+            title={disabled ? `${btn.label} — rendered mode only` : title}
             className={active ? "active" : ""}
             disabled={disabled}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => handleClick(btn)}
           >
             {btn.icon}
-            {heldModifier === "ctrl" && btn.shortcut && (
-              <span className="markd-hotkey-hint">{btn.shortcut}</span>
+            {heldModifier === "ctrl" && chord && (
+              <span className="markd-hotkey-hint">{chord.replace("Mod+", isMac ? "⌘" : "").replace("Shift+", "⇧").replace("Alt+", isMac ? "⌥" : "Alt+")}</span>
             )}
           </button>
         );

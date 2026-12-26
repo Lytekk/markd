@@ -271,6 +271,72 @@ describe("application shortcuts with editor focus", () => {
     await key("0");
     expect(localStorage.getItem("markd-zoom")).toBe("100");
   });
+
+  it("keeps app shortcuts out of the command palette until Escape", async () => {
+    await start("unchanged");
+    source().focus();
+    await key("p", true);
+    const input = await screen.findByPlaceholderText("Type a command…");
+    await waitFor(() => expect(input).toHaveFocus());
+    fireEvent.keyDown(input, { key: "P", ctrlKey: true, shiftKey: true });
+    fireEvent.keyDown(input, { key: "n", ctrlKey: true });
+    expect(input).toHaveFocus();
+    expect(tabs()).toHaveLength(1);
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(active()).not.toHaveClass("dirty");
+  });
+
+  it("finds the shortcut table from Source and restores the caret without leaking shortcuts", async () => {
+    await start("alpha beta");
+    source().focus();
+    source().setSelectionRange(1, 4);
+    await key("p", true);
+    const palette = await screen.findByPlaceholderText("Type a command…");
+    await waitFor(() => expect(palette).toHaveFocus());
+    fireEvent.change(palette, { target: { value: "hotkeys" } });
+    fireEvent.keyDown(palette, { key: "Enter" });
+    const filter = await screen.findByRole("textbox", { name: "Filter shortcuts" });
+    expect(filter).toHaveFocus();
+    fireEvent.keyDown(filter, { key: "/", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    fireEvent.keyDown(filter, { key: "Escape" });
+    expect(source()).toHaveFocus();
+    expect([source().selectionStart, source().selectionEnd]).toEqual([1, 4]);
+    expect(tabs()).toHaveLength(1);
+    expect(active()).not.toHaveClass("dirty");
+    expect(source().value).toBe("alpha beta");
+  });
+
+  it("does not treat a Meta+Alt heading shortcut as a sidebar key", async () => {
+    await start("alpha");
+    fireEvent.keyDown(window, { key: "2", altKey: true });
+    source().select();
+    fireEvent.keyDown(source(), { key: "1", altKey: true, metaKey: true });
+    expect(source().value).toBe("# alpha");
+    expect(document.querySelector(".markd-sidebar-tab.active")).toHaveTextContent("Outline");
+  });
+
+  it.each(["Rich", "Source"])("navigates matches from a Replace field without editing in %s", async mode => {
+    await start("alpha beta alpha");
+    if (mode === "Rich") await key("/");
+    await key("h");
+    const find = screen.getByPlaceholderText("Find...");
+    const replacement = screen.getByPlaceholderText("Replace...");
+    fireEvent.change(find, { target: { value: "alpha" } });
+    fireEvent.change(replacement, { target: { value: "another" } });
+    await screen.findByText("1 of 2");
+    fireEvent.keyDown(replacement, { key: "Enter" });
+    await screen.findByText("2 of 2");
+    fireEvent.keyDown(replacement, { key: "Enter", shiftKey: true });
+    await screen.findByText("1 of 2");
+    fireEvent.keyDown(replacement, { key: "Escape" });
+    expect(screen.queryByRole("search")).toBeNull();
+    fireEvent.keyDown(window, { key: "F3" });
+    await waitFor(() => expect(document.querySelector(".markd-search-current")).toHaveTextContent("alpha"));
+    expect(active()).not.toHaveClass("dirty");
+    expect(writes).toHaveLength(0);
+  });
 });
 
 describe("document ownership through the application", () => {
