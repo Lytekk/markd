@@ -1,5 +1,10 @@
-import { describe, it, expect } from "vitest";
-import { getSectionEnd, type HeadingEntry } from "./section-commands";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import { Editor } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import { Markdown } from "tiptap-markdown";
+import { getExtensions } from "./editor-extensions";
+import { attachRenderedState, createEditHistory, recordRenderedEdit, travelEditHistory } from "./edit-history";
+import { extractHeadings, getSectionEnd, SECTION_MOVE_META, SectionCommands, type HeadingEntry, type SectionMove } from "./section-commands";
 import { createTestDoc } from "@/test/editor-helpers";
 
 describe("getSectionEnd", () => {
@@ -65,5 +70,149 @@ describe("getSectionEnd", () => {
     const configIdx = headings.findIndex((h) => h.text === "Config");
     const end = getSectionEnd(headings, configIdx, doc.content.size);
     expect(end).toBe(doc.content.size);
+  });
+});
+
+describe("moveSection", () => {
+  let editor: Editor;
+  const a = "<h2>A</h2><p>body A</p><h4>deep</h4><p><strong>child</strong></p>";
+  const b = "<h2>Bravo</h2><h3>nested</h3><p>body B</p>";
+  const c = "<h2>C</h2><p>body C</p>";
+  const prefix = "<p>intro</p><h1>Parent</h1>";
+  const suffix = "<h1>Next</h1><h2>D</h2>";
+
+  function open(content: string) {
+    editor = new Editor({ extensions: [StarterKit, SectionCommands], content });
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    editor.destroy();
+  });
+
+  it("moves whole peer subtrees across multiple siblings in one undoable dispatch", () => {
+    const original = prefix + a + b + c + suffix;
+    const moved = prefix + b + c + a + suffix;
+    open(original);
+    const dispatch = vi.spyOn(editor.view, "dispatch");
+    expect(editor.can().moveSection(1, 5)).toBe(true);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(editor.getHTML()).toBe(original);
+    expect(editor.commands.moveSection(1, 5)).toBe(true);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(editor.getHTML()).toBe(moved);
+    expect(editor.commands.undo()).toBe(true);
+    expect(editor.getHTML()).toBe(original);
+    expect(editor.commands.redo()).toBe(true);
+    expect(editor.getHTML()).toBe(moved);
+    expect(editor.commands.moveSection(4, 1)).toBe(true);
+    expect(editor.getHTML()).toBe(original);
+  });
+
+  it.each([
+    [1, 3, 6, 9],
+    [3, 1, 6, 9],
+    [1, 5, 6, 11],
+    [5, 1, 9, 11],
+  ])("describes the block swap for row %i to row %i", (from, to, split, end) => {
+    open(prefix + a + b + c + suffix);
+    const before = editor.getJSON().content!;
+    let move: SectionMove | undefined;
+    editor.once("update", ({ transaction }) => { move = transaction.getMeta(SECTION_MOVE_META); });
+    expect(editor.commands.moveSection(from, to)).toBe(true);
+    expect(move).toEqual({ start: 2, split, end });
+    expect(editor.getJSON().content).toEqual([
+      ...before.slice(0, 2), ...before.slice(split, end), ...before.slice(2, split), ...before.slice(end),
+    ]);
+  });
+
+  it("omits block swap metadata when earlier steps changed the document", () => {
+    open(prefix + a + b);
+    const update = vi.fn();
+    editor.once("update", ({ transaction }) => update(transaction.getMeta(SECTION_MOVE_META)));
+    expect(editor.chain().insertContentAt(1, "new ").moveSection(1, 3).run()).toBe(true);
+    expect(editor.getHTML()).toBe(prefix.replace("intro", "new intro") + b + a);
+    expect(update).toHaveBeenCalledWith(undefined);
+  });
+
+  it("uses the current chained document and its coordinates", () => {
+    open(prefix + a + b + c);
+    const update = vi.fn();
+    editor.once("update", ({ transaction }) => update(transaction.getMeta(SECTION_MOVE_META)));
+    expect(editor.chain().moveSection(1, 3).moveSection(3, 5).run()).toBe(true);
+    expect(update).toHaveBeenCalledWith(undefined);
+    expect(editor.getHTML()).toBe(prefix + b + c + a);
+    editor.commands.undo();
+    expect(editor.getHTML()).toBe(prefix + a + b + c);
+  });
+
+  it("rejects invalid indices, ancestors, descendants and peers under another parent", () => {
+    open(prefix + a + b + c + suffix);
+    const original = editor.state.doc;
+    const updated = vi.fn();
+    editor.on("update", updated);
+    for (const [from, to] of [[-1, 1], [1, 8], [NaN, 1], [1, 1.5], [1, 1], [0, 1],
+      [1, 0], [1, 2], [3, 2], [1, 7], [7, 5]] as const) {
+      expect(editor.can().moveSection(from, to)).toBe(false);
+      expect(editor.commands.moveSection(from, to)).toBe(false);
+    }
+    expect(editor.state.doc).toBe(original);
+    expect(updated).not.toHaveBeenCalled();
+    expect(editor.can().undo()).toBe(false);
+  });
+
+  it("does not cross an empty parent omitted from the outline", () => {
+    open(prefix + a + "<h1></h1>" + b);
+    expect(editor.commands.moveSection(1, 3)).toBe(false);
+  });
+
+  it("rejects moves that would split a visible subtree at a hidden section boundary", () => {
+    open("<h1>A</h1><h1></h1><h2>child</h2><h1>B</h1>");
+    const original = editor.state.doc;
+    expect(editor.commands.moveSection(0, 2)).toBe(false);
+    expect(editor.state.doc).toBe(original);
+  });
+
+  it("never cuts through a blockquote to move a heading", () => {
+    open("<h1>A</h1><blockquote><h1>B</h1><p>quote</p></blockquote><h1>C</h1>");
+    const original = editor.state.doc;
+    expect(editor.commands.moveSection(0, 1)).toBe(false);
+    expect(editor.commands.moveSection(1, 2)).toBe(false);
+    expect(editor.state.doc).toBe(original);
+  });
+
+  it("records one shared history entry with the reordered Markdown and restores both orders", () => {
+    const alpha = "# Alpha\n\nbody Alpha\n\n## child A\n\nbody child A";
+    const bravo = "# Bravo\n\nbody Bravo";
+    const original = alpha + "\n\n" + bravo;
+    const history = createEditHistory(original);
+    editor = new Editor({
+      extensions: [...getExtensions({ getFileDir: () => "", editingBridge: {
+        isSource: () => false,
+        travel(redo, { tr, dispatch }) {
+          if (!dispatch) return true;
+          const target = travelEditHistory(history, redo)?.rendered;
+          if (!target) return false;
+          tr.replaceWith(0, tr.doc.content.size, target.doc.content);
+          tr.setMeta("sharedHistoryRestore", true);
+          return true;
+        },
+      } }), Markdown],
+      content: original,
+    });
+    attachRenderedState(history.current, editor.state);
+    editor.on("update", ({ transaction }) => {
+      if (transaction.getMeta("sharedHistoryRestore")) return;
+      expect(transaction.getMeta(SECTION_MOVE_META)).toEqual({ start: 0, split: 4, end: 6 });
+      recordRenderedEdit(history, editor, "", transaction);
+    });
+    expect(editor.commands.moveSection(0, 2)).toBe(true);
+    expect(history.past).toHaveLength(1);
+    expect(history.current.text).toBe(bravo + "\n\n" + alpha);
+    expect(editor.commands.undo()).toBe(true);
+    expect(history.current.text).toBe(original);
+    expect(extractHeadings(editor).map(h => h.text)).toEqual(["Alpha", "child A", "Bravo"]);
+    expect(editor.commands.redo()).toBe(true);
+    expect(extractHeadings(editor).map(h => h.text)).toEqual(["Bravo", "Alpha", "child A"]);
   });
 });
