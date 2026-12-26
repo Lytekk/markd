@@ -451,11 +451,19 @@ body {
   text-overflow: ellipsis;
 }
 
-.markd-menubar-shortcut {
-  color: var(--text-color);
-  opacity: 0.5;
-  font-size: 12px;
-  font-family: var(--monospace);
+/* Keyboard shortcuts in menus and the command palette. Snippet triggers
+   live inside a separate line and keep their existing treatment. */
+.markd-menubar-shortcut,
+.markd-context-shortcut,
+.markd-command-item > .markd-command-hint {
+  color: var(--primary-color);
+  font: 600 13px/1.2 var(--font-family);
+  white-space: nowrap;
+}
+
+/* Keep the action legible beside longer chords such as Ctrl+Shift+Tab. */
+.markd-menubar-item:has(.markd-menubar-shortcut) {
+  min-width: max-content;
 }
 
 .markd-menubar-chevron {
@@ -1400,14 +1408,18 @@ body {
   color: #fff;
 }
 
-.markd-command-hint {
+.markd-command-item.selected > :is(.markd-command-label, .markd-command-hint) {
+  color: var(--bg-color);
+}
+
+.markd-snippet-line .markd-command-hint {
   font-size: 11px;
   opacity: 0.6;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-.markd-command-item.selected .markd-command-hint {
+.markd-command-item.selected .markd-snippet-line .markd-command-hint {
   opacity: 0.85;
 }
 
@@ -2002,8 +2014,6 @@ body {
 }
 
 .markd-context-shortcut {
-  font-size: 11px;
-  color: var(--control-text-color);
   margin-left: 24px;
 }
 
