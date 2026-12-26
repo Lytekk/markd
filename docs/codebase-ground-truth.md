@@ -162,6 +162,17 @@ surface, not a proof supplied by the worker tests.
 
 ## 6. Chrome and responsive-layout invariants [RE-DERIVED]
 
+**Keyboard reference.** Help → Keyboard Shortcuts and the command palette
+open the same searchable table in `ModalHost`. The filter, current row and
+Close button participate in the dialog's focus loop. Arrow keys, Home and End
+move between rows. Escape returns focus to the launcher or previous editor.
+
+`src/lib/keyboard-shortcuts.ts` supplies the platform labels, app dispatch
+and menu hints. The app switch is exhaustive. Editor keymaps remain owned
+by TipTap and `sourceShortcut`. The formatting tests exercise both with
+the listed chords. For new shortcuts, check for a second action in the
+focused editor before the event reaches the window.
+
 These presentation rules are load-bearing because they determine whether active
 content and controls remain reachable as tabs, tables, sidebar state, and window
 width change.

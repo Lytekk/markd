@@ -22,9 +22,9 @@ Published publicly because it solves a real problem and a few people asked. If i
 - External file modification detection — prompts to reload when a file changes on disk
 - Recent files, folder-tree sidebar, outline panel with scroll-aware active heading highlight, and collapsible heading sections — the outline stays live in source mode too (parsed from the raw markdown, click to jump)
 - Create, rename, and delete files/folders from the file-tree right-click menu (delete moves to the OS recycle bin, so it's recoverable)
-- Drag-to-reorder document sections from the outline sidebar (or keyboard Alt+Up/Down)
+- Reorder sections in Rich by dragging in Outline or focusing a heading there and pressing Alt+Up/Down
 - Find + replace (Ctrl+F / Ctrl+H) with regex, whole-word, and case-sensitive toggles — each tab remembers its last search, so reopening the panel picks up where you left off; works in source mode too, with in-text match highlighting, and the panel survives toggling between views
-- F3 / Shift+F3 to find next/previous without reopening the panel; Ctrl+F3 to select word and search (both also work in source mode)
+- F3 / Shift+F3 to find next/previous without reopening the panel, Ctrl+F3 to find the selection or ASCII word at the caret in either view
 - Ctrl+R reloads the active tab, Ctrl+Shift+R reloads all tabs, and Ctrl+Shift+S opens Save As
 - Alt+1 / Alt+2 to switch between Recent and Outline
 - Hotkey hint ribbon — hold Ctrl to see toolbar shortcuts, hold Alt to see sidebar shortcuts
@@ -41,12 +41,12 @@ Published publicly because it solves a real problem and a few people asked. If i
 - LaTeX math via [KaTeX](https://katex.org) — inline `$x$` and block `$$...$$`; double-click a rendered formula to edit its source
 - Customizable text snippets (Ctrl+Space) with `{{date}}`/`{{time}}`/`{{datetime}}` tokens and an add/edit/delete manager
 - Command palette (Ctrl+Shift+P) for quick command access
-- Links — Ctrl+K to add/edit, Ctrl/Cmd-click to open in your system browser
+- Links — Ctrl+K adds a link in either view and edits links in Rich. Ctrl/Cmd-click a Rich link to open it in your browser.
 - Relative image paths resolve against the current file's directory — your markdown stays portable
 - Round-trip faithful saves — an untouched file saves byte-identical (no markdown normalization churn), raw HTML like `<placeholder>` or `<details>` blocks is preserved verbatim (shown as muted source chips), and `**bold with `code` inside**` survives
 - Single-instance: opening a file while Markd is running opens it in a new tab
 - `.md` / `.markdown` / `.mdx` / `.txt` file associations on install
-- Full width toggle (Ctrl+Shift+F → status bar toggle) for the editor column
+- Switch the editor column width with **View → Full Width** or **Full** in the status bar
 - PDF export via print-to-file with chrome-less print stylesheet
 
 ### Saving and editing
