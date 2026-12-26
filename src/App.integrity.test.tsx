@@ -167,6 +167,25 @@ describe("document ownership through the application", () => {
     expect(active()).not.toHaveClass("dirty");
   });
 
+  it.each(["save", "save as", "save all"])("retains the draft and explains an unsafe WSL replacement on %s", async kind => {
+    await start("original");
+    type("draft");
+    beforeWrite = async () => { throw new Error("MARKD_WSL_PERMISSIONS"); };
+    if (kind === "save all") {
+      disk.set(B, "other");
+      await open(B);
+      await key("w", true);
+      await click("Save All");
+    } else {
+      picker = A;
+      await key("s", kind === "save as");
+    }
+    expect(await screen.findByText(/preserve WSL file permissions/)).toBeInTheDocument();
+    expect(tabs()[0]).toHaveClass("dirty");
+    expect(disk.get(A)).toBe("original");
+    await click("OK");
+  });
+
   it("blocks Save All against changed disk contents and keeps both the original and the edit", async () => {
     await start("original");
     type("original!");

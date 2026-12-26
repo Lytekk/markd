@@ -6,8 +6,14 @@ use std::sync::{Mutex, MutexGuard};
 use tempfile::NamedTempFile;
 
 #[cfg(windows)]
+#[path = "windows_metadata.rs"]
+mod windows_metadata;
+#[cfg(windows)]
 #[path = "windows_publish.rs"]
 mod windows_publish;
+#[cfg(windows)]
+#[path = "wsl_metadata.rs"]
+mod wsl_metadata;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DirectoryEntry {
@@ -172,6 +178,8 @@ pub(crate) enum ExpectedDisk {
 #[derive(Debug)]
 pub(crate) enum WriteError {
     Conflict,
+    #[cfg(windows)]
+    WslPermissions,
     Io(io::Error),
 }
 
@@ -307,8 +315,16 @@ fn stage_write<'a>(
     let dir = target
         .parent()
         .ok_or_else(|| invalid_path_error("missing parent"))?;
-    let stage = |permissions: Option<&fs::Permissions>| -> io::Result<NamedTempFile> {
+    let stage = |permissions: Option<&fs::Permissions>| -> Result<NamedTempFile, WriteError> {
+        #[cfg(windows)]
+        let mut temp = if permissions.is_some() {
+            windows_metadata::replacement_sibling(target, dir)?
+        } else {
+            NamedTempFile::new_in(dir)?
+        };
+        #[cfg(not(windows))]
         let mut temp = NamedTempFile::new_in(dir)?;
+        #[cfg(not(windows))]
         if let Some(permissions) = permissions {
             temp.as_file().set_permissions(permissions.clone())?;
         }

@@ -54,7 +54,7 @@ export async function saveBackgroundTab(
       return result;
     });
     if (ok === null || !shouldWrite()) return { outcome: "superseded" };
-    if (ok !== true) return { outcome: ok === "conflict" ? "conflict" : "failed" };
+    if (ok !== true) return { outcome: ok === false ? "failed" : ok };
     return {
       outcome: "written",
       saved: { filePath: path, fileName: tab.fileName, savedContent },

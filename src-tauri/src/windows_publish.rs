@@ -7,35 +7,27 @@
 //! Unsupported filesystems use the portable guarded rename. Once selected,
 //! any failure aborts this save, never a retry with weaker protection.
 
+use super::windows_metadata::{identity, preserve_metadata, verify_sibling, volume_flags, wide};
 use super::{existing_error, open_document, verify_handle, WriteError};
-use std::ffi::{c_void, OsStr, OsString};
+use std::ffi::c_void;
 use std::fs::{File, Permissions};
 use std::io;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use tempfile::NamedTempFile;
 use windows_sys::core::{s, w, GUID};
-use windows_sys::Win32::Foundation::{
-    ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, INVALID_HANDLE_VALUE,
-};
+use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    FileBasicInfo, FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
-    GetVolumeInformationByHandleW, MoveFileExW, SetFileInformationByHandle, DELETE,
-    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
-    FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-    LPPROGRESS_ROUTINE, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING, TXFS_MINIVERSION,
-    WIN32_FIND_STREAM_DATA,
+    MoveFileExW, DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, LPPROGRESS_ROUTINE,
+    MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING, TXFS_MINIVERSION,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
-use windows_sys::Win32::System::SystemServices::{FILE_NAMED_STREAMS, FILE_SUPPORTS_TRANSACTIONS};
+use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_TRANSACTIONS;
 
 type Proc = unsafe extern "system" fn() -> isize;
 type Begin = unsafe extern "system" fn(
@@ -125,147 +117,6 @@ pub(super) fn supported(temp: &NamedTempFile, target: &Path) -> Option<&'static 
     API.get_or_init(load).as_ref()
 }
 
-fn volume_flags(file: &File) -> Option<u32> {
-    let mut flags = 0;
-    // SAFETY: the same-directory staging handle is live and only the flags
-    // output is requested. A share may lack volume information altogether.
-    let ok = unsafe {
-        GetVolumeInformationByHandleW(
-            file.as_raw_handle(),
-            null_mut(),
-            0,
-            null_mut(),
-            null_mut(),
-            &mut flags,
-            null_mut(),
-            0,
-        )
-    };
-    (ok != 0).then_some(flags)
-}
-
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain([0]).collect()
-}
-
-// tempfile's Windows persist resets all attributes to NORMAL. Instead, set
-// the ordinary user flags on the sibling handle and publish it directly.
-// Never clear or modify attributes on the original file.
-fn preserve_metadata(target: &Path, file: &File, path: &Path, staged: &File) -> io::Result<()> {
-    let flags = file.metadata()?.file_attributes();
-    let info = FILE_BASIC_INFO {
-        FileAttributes: FILE_ATTRIBUTE_ARCHIVE
-            | (flags
-                & (FILE_ATTRIBUTE_HIDDEN
-                    | FILE_ATTRIBUTE_SYSTEM
-                    | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)),
-        ..Default::default()
-    };
-    // SAFETY: the buffer and writable staging handle are live for the call.
-    if unsafe {
-        SetFileInformationByHandle(
-            staged.as_raw_handle(),
-            FileBasicInfo,
-            std::ptr::from_ref(&info).cast(),
-            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    copy_streams(target, path, staged)
-}
-
-/// Win32 returns a :name:$DATA suffix, including the unnamed ::$DATA
-/// stream. Use the raw UTF-16 name and never interpret it as a child path.
-fn stream_path(path: &Path, name: &OsStr) -> OsString {
-    let mut path = path.as_os_str().to_owned();
-    path.push(name);
-    path
-}
-
-fn copy_streams(target: &Path, path: &Path, staged: &File) -> io::Result<()> {
-    struct Search(HANDLE);
-    impl Drop for Search {
-        fn drop(&mut self) {
-            // SAFETY: the sole owner of a successful FindFirstStreamW handle.
-            unsafe {
-                FindClose(self.0);
-            }
-        }
-    }
-    let mut data = WIN32_FIND_STREAM_DATA::default();
-    // SAFETY: a NUL-terminated path and the output type for FindStreamInfoStandard.
-    let raw = unsafe {
-        FindFirstStreamW(
-            wide(target).as_ptr(),
-            FindStreamInfoStandard,
-            std::ptr::from_mut(&mut data).cast(),
-            0,
-        )
-    };
-    if raw == INVALID_HANDLE_VALUE {
-        let error = io::Error::last_os_error();
-        // Documented response for a filesystem without streams. Never
-        // interpret enumeration failure on a stream-capable volume as empty.
-        if matches!(
-            error.raw_os_error().map(|e| e as u32),
-            Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED)
-        ) && volume_flags(staged).is_some_and(|flags| flags & FILE_NAMED_STREAMS == 0)
-        {
-            return Ok(());
-        }
-        return Err(error);
-    }
-    let search = Search(raw);
-    loop {
-        let name = data.cStreamName.split(|&c| c == 0).next().unwrap();
-        if !name.iter().copied().eq("::$DATA".encode_utf16()) {
-            if name.first() != Some(&u16::from(b':'))
-                || name
-                    .iter()
-                    .any(|&c| c == u16::from(b'/') || c == u16::from(b'\\'))
-                || data.StreamSize < 0
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Invalid stream name",
-                ));
-            }
-            let name = OsString::from_wide(name);
-            // Rust's default sharing lets this read coexist with our own
-            // transacted writer. The primary deny-write/delete handle stays
-            // live. An inaccessible stream aborts the whole save.
-            let input = File::options()
-                .read(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(stream_path(target, &name))?;
-            let mut output = File::options()
-                .write(true)
-                .create_new(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(stream_path(path, &name))?;
-            if io::copy(
-                &mut io::Read::take(input, data.StreamSize as u64 + 1),
-                &mut output,
-            )? != data.StreamSize as u64
-            {
-                return Err(io::Error::other("Stream changed while saving"));
-            }
-            output.sync_all()?;
-        }
-        // SAFETY: search and the output buffer remain live.
-        if unsafe { FindNextStreamW(search.0, std::ptr::from_mut(&mut data).cast()) } == 0 {
-            let error = io::Error::last_os_error();
-            return if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
-                Ok(())
-            } else {
-                Err(error)
-            };
-        }
-    }
-}
-
 pub(super) fn replace_without_transaction(
     target: &Path,
     temp: NamedTempFile,
@@ -275,12 +126,28 @@ pub(super) fn replace_without_transaction(
     let from = wide(temp.path());
     let to = wide(target);
     let file = open_document(target, true).map_err(existing_error)?;
+    // Reject stale bytes before copying any metadata or widening WSL
+    // permissions. Check the path again after that work just before rename.
+    verify_handle(&file, target, expected, Some(permissions))?;
     preserve_metadata(target, &file, temp.path(), temp.as_file())?;
-    let mut staged = temp.into_temp_path();
+    super::wsl_metadata::inherit(target, &file, &temp)?;
+    let original_id = identity(&file)?;
     // Complete all metadata work before the final content comparison. Keep
     // the existing fallback's minimal interval between close and rename.
-    verify_handle(&file, target, expected, Some(permissions))?;
+    // A Linux process can displace the original inode under a live 9P
+    // handle. Re-open the path after metadata work for the comparison.
     drop(file);
+    let final_file = open_document(target, true).map_err(existing_error)?;
+    if identity(&final_file)? != original_id {
+        return Err(WriteError::Conflict);
+    }
+    verify_handle(&final_file, target, expected, Some(permissions))?;
+    // Keep draft readers and writers excluded for the second comparison,
+    // including a potentially slow network read. Recheck the staging name
+    // while both handles are still open.
+    verify_sibling(temp.path(), temp.as_file())?;
+    let mut staged = temp.into_temp_path();
+    drop(final_file);
     // SAFETY: both absolute paths are NUL-terminated and live.
     if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
         return Err(io::Error::last_os_error().into());
@@ -336,6 +203,7 @@ impl Transactions {
             verify_handle(&file, target, expected, Some(permissions))?;
             preserve_metadata(target, &file, &staged, &staged_file)?;
             drop(file);
+            verify_sibling(&staged, &staged_file)?;
             drop(staged_file);
             after_verification();
             if (self.rename)(

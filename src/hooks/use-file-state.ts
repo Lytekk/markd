@@ -176,7 +176,7 @@ export function useFileState(tabs?: TabOwners) {
       if (!current.isDirty) return "written"; // Clean Ctrl+S must not replace a newer disk version.
       const expected = current.savedContent;
       const ok = await saveToFile(path, md, { kind: "existing", content: expected });
-      if (ok !== true) return ok === "conflict" ? "conflict" : "failed";
+      if (ok !== true) return ok === false ? "failed" : ok;
       // A reload may have observed the old bytes just before publication.
       // That new buffer must not auto-write stale data over a later version.
       if ((owner ? getLoadRevision?.(owner) : stateRef.current.openCount) !== load) return "superseded";
@@ -342,7 +342,7 @@ export function useFileState(tabs?: TabOwners) {
         } : undefined,
       }));
       if (result.status !== "saved") {
-        if (result.status === "conflict") cancelAutoSavePause(pause);
+        if (result.status === "conflict" || result.status === "wsl-permissions") cancelAutoSavePause(pause);
         return isCurrent() ? result.status : "superseded";
       }
       if (!sameLoad()) return "superseded";

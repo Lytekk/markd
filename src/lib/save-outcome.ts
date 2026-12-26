@@ -21,6 +21,8 @@ export type SaveOutcome =
   | "superseded"
   /** The target disappeared or no longer has the bytes this edit started from. */
   | "conflict"
+  /** The Linux permissions on a WSL share could not be safely transferred. */
+  | "wsl-permissions"
   /** Another open buffer already owns the chosen destination. */
   | "in-use"
   /** The write was attempted and did not succeed. The document is unsaved. */
@@ -28,7 +30,7 @@ export type SaveOutcome =
 
 /** True only when the document is genuinely unsaved because a write failed. */
 export function isSaveFailure(outcome: SaveOutcome): boolean {
-  return outcome === "failed" || outcome === "conflict" || outcome === "in-use";
+  return outcome === "failed" || outcome === "wsl-permissions" || outcome === "conflict" || outcome === "in-use";
 }
 
 /**
@@ -57,6 +59,10 @@ export function shouldRetrySupersededActiveSave(
  * interrupted. Untitled documents get the same treatment as named ones.
  */
 export function saveOutcomeMessage(outcome: SaveOutcome, fileName: string): string | null {
+  if (outcome === "wsl-permissions") {
+    return '"' + fileName + '" remains unsaved. Markd could not preserve WSL file permissions. ' +
+      "Check the file owner, access permissions and Python 3 in the distribution, or use Save As to create a separate file.";
+  }
   if (outcome === "conflict") {
     return `"${fileName}" could not be saved because the file on disk changed or was removed. Your edits are still in Markd. Use Save As to keep a separate copy, or reload to use the disk version.`;
   }

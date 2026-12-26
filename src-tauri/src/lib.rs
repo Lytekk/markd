@@ -246,19 +246,27 @@ fn write_error(error: file_ops::WriteError) -> String {
         file_ops::WriteError::Conflict => format!(
             "{DISK_CONFLICT_ERROR_CODE}: The file changed on disk. Check the current version before saving."
         ),
+        #[cfg(windows)]
+        file_ops::WriteError::WslPermissions => "MARKD_WSL_PERMISSIONS: Cannot preserve WSL file permissions.".to_string(),
         file_ops::WriteError::Io(error) => io_error("save this file", &error),
     }
 }
 
 #[tauri::command]
-fn write_file(
+async fn write_file(
     app: tauri::AppHandle,
     path: String,
     content: String,
     expected: file_ops::ExpectedDisk,
 ) -> Result<(), String> {
-    let target = ensure_allowed_path(&app, Path::new(&path))?;
-    file_ops::write_atomic(&target, content.as_bytes(), &expected).map_err(write_error)
+    // Syncing the sibling, copying streams and checking WSL modes can block.
+    // Keep them off the window thread and preserve the same publication lock.
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = ensure_allowed_path(&app, Path::new(&path))?;
+        file_ops::write_atomic(&target, content.as_bytes(), &expected).map_err(write_error)
+    })
+    .await
+    .map_err(|_| "Save interrupted.".to_string())?
 }
 
 #[derive(Serialize, Clone)]
