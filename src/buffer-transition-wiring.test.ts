@@ -15,8 +15,8 @@ describe("buffer-transition wiring (src/App.tsx)", () => {
   });
 
   it("routes destructive New and Open actions through tab-safe handlers", () => {
-    expect(app).toMatch(/case "o":\s*e\.preventDefault\(\);\s*void handleOpenFile\(\);/);
-    expect(app).toMatch(/case "n":\s*e\.preventDefault\(\);\s*handleNewTab\(\);/);
+    expect(app).toMatch(/case "open":\s*e\.preventDefault\(\);\s*void handleOpenFile\(\);/);
+    expect(app).toMatch(/case "newFile":\s*e\.preventDefault\(\);\s*handleNewTab\(\);/);
     expect(app).toContain("onNew={handleNewTab}");
     expect(app).toContain("onOpen={handleOpenFile}");
   });

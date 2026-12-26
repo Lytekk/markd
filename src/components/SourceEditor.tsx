@@ -19,6 +19,7 @@ interface SourceEditorProps {
 }
 
 const GUTTER_MEASURE_DELAY_MS = 80;
+const SEGMENTS_PER_GROUP = 128;
 
 // The backdrop is a text twin painted behind the transparent textarea: same
 // metrics, syntax-colored glyphs and optional search marks. A plain
@@ -27,7 +28,7 @@ const GUTTER_MEASURE_DELAY_MS = 80;
 function renderHighlightSegments(text: string, syntax: SyntaxSpan[], ranges: TextRange[], current: number): ReactNode[] {
   const boundaries = [...new Set([0, text.length, ...syntax.flatMap(s => [s.start, s.end]), ...ranges.flatMap(r => [r.start, r.end])])].sort((a, b) => a - b);
   let token = 0, match = 0;
-  return boundaries.slice(0, -1).map((start, i) => {
+  const segments = boundaries.slice(0, -1).map((start, i) => {
     const end = boundaries[i + 1]!;
     while (token < syntax.length && syntax[token]!.end <= start) token++;
     while (match < ranges.length && ranges[match]!.end <= start) match++;
@@ -37,10 +38,19 @@ function renderHighlightSegments(text: string, syntax: SyntaxSpan[], ranges: Tex
       {found ? <mark className={match === current ? "markd-search-current" : undefined}>{content}</mark> : content}
     </span>;
   });
+  // Recoloring replaces one plain segment with thousands of siblings
+  // before the trailing newline. React searches ahead on each placement.
+  // Real inline parents bound that search without changing text offsets.
+  if (segments.length <= SEGMENTS_PER_GROUP) return segments;
+  const groups: ReactNode[] = [];
+  for (let i = 0; i < segments.length; i += SEGMENTS_PER_GROUP) {
+    groups.push(<span key={i}>{segments.slice(i, i + SEGMENTS_PER_GROUP)}</span>);
+  }
+  return groups;
 }
 
 export function SourceEditor({
-  markdown,
+  markdown: value,
   history: tabHistory,
   onHistory,
   onMarkdownChange,
@@ -49,29 +59,25 @@ export function SourceEditor({
   searchRanges,
   searchCurrent,
 }: SourceEditorProps) {
-  const localHistory = useRef(createEditHistory(markdown));
-  const history = tabHistory ?? localHistory.current;
+  const [localHistory] = useState(() => createEditHistory(value));
+  const history = tabHistory ?? localHistory;
   const historyRef = useRef(history);
   historyRef.current = history;
-  const [value, setValue] = useState(markdown);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const displayedHistoryRef = useRef<EditHistory | null>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    recordSourceEdit(history, markdown);
-    setValue(markdown);
-  }, [markdown, history]);
-
+  // The parent owns the displayed Markdown. Mirroring it via a passive
+  // effect committed the previous document under the arriving tab's name.
   useLayoutEffect(() => {
     const ta = textareaRef.current;
-    if (value !== markdown) return;
+    recordSourceEdit(history, value);
     if (ta && displayedHistoryRef.current !== history) {
       ta.setSelectionRange(history.current.start, history.current.end);
     }
     displayedHistoryRef.current = history;
-  }, [value, markdown, history]);
+  }, [value, history]);
 
   useEffect(() => {
     textareaRef.current?.focus();
@@ -80,7 +86,6 @@ export function SourceEditor({
   const handleChange = useCallback(
     (e: React.ChangeEvent<HTMLTextAreaElement>) => {
       recordSourceEdit(history, e.target.value, e.target.selectionStart, e.target.selectionEnd, (e.nativeEvent as InputEvent).inputType);
-      setValue(e.target.value);
       onMarkdownChange(e.target.value);
     },
     [onMarkdownChange, history],
@@ -107,7 +112,6 @@ export function SourceEditor({
         const ta = e.currentTarget;
         const next = applySourceCommand(value, { start: ta.selectionStart, end: ta.selectionEnd }, command);
         recordSourceEdit(history, next.text, next.start, next.end);
-        setValue(next.text);
         onMarkdownChange(next.text);
         requestAnimationFrame(() => {
           if (historyRef.current === history && textareaRef.current === ta) revealRange(ta, next);
@@ -121,7 +125,6 @@ export function SourceEditor({
         if (onHistory) { onHistory(redo); return; }
         const next = travelEditHistory(history, redo);
         if (next) {
-          setValue(next.text);
           onMarkdownChange(next.text);
           const textarea = e.currentTarget;
           requestAnimationFrame(() => {
@@ -132,7 +135,7 @@ export function SourceEditor({
         }
         return;
       }
-      if (e.key === "Tab") {
+      if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         const textarea = e.currentTarget;
         const start = textarea.selectionStart;
@@ -140,7 +143,6 @@ export function SourceEditor({
         const newValue =
           value.substring(0, start) + "  " + value.substring(end);
         recordSourceEdit(history, newValue, start + 2);
-        setValue(newValue);
         onMarkdownChange(newValue);
         requestAnimationFrame(() => {
           if (textareaRef.current === textarea && historyRef.current === history) {
@@ -242,7 +244,7 @@ export function SourceEditor({
 
   // Never paint stale colored text over live typing. Until the coalesced
   // tokenizer catches up, render the exact current text with its base color.
-  const [syntax, setSyntax] = useState(() => ({ text: markdown, spans: sourceSyntax(markdown) }));
+  const [syntax, setSyntax] = useState(() => ({ text: value, spans: sourceSyntax(value) }));
   useEffect(() => {
     if (syntax.text === value) return;
     const timer = window.setTimeout(() => setSyntax({ text: value, spans: sourceSyntax(value) }), 60);

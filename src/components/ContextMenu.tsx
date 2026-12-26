@@ -1,3 +1,4 @@
+import { shortcut, formatChords, keyLabel } from "@/lib/keyboard-shortcuts";
 import { useState, useEffect, useCallback, useRef } from "react";
 import type { Editor } from "@tiptap/react";
 import { promptModal } from "@/lib/modal";
@@ -40,33 +41,33 @@ export async function promptAndInsertImage(editor: Editor): Promise<void> {
 const MENU_ITEMS: MenuEntry[] = [
   {
     label: "Cut",
-    shortcut: "Ctrl+X",
+    shortcut: shortcut("cut"),
     action: () => document.execCommand("cut"),
   },
   {
     label: "Copy",
-    shortcut: "Ctrl+C",
+    shortcut: shortcut("copy"),
     action: () => document.execCommand("copy"),
   },
   {
     label: "Paste",
-    shortcut: "Ctrl+V",
+    shortcut: shortcut("paste"),
     action: () => document.execCommand("paste"),
   },
   {
     label: "Select All",
-    shortcut: "Ctrl+A",
+    shortcut: shortcut("selectAll"),
     action: (e) => e.commands.selectAll(),
   },
   "separator",
   {
     label: "Bold",
-    shortcut: "Ctrl+B",
+    shortcut: keyLabel(formatChords.Bold),
     action: (e) => e.chain().focus().toggleBold().run(),
   },
   {
     label: "Italic",
-    shortcut: "Ctrl+I",
+    shortcut: keyLabel(formatChords.Italic),
     action: (e) => e.chain().focus().toggleItalic().run(),
   },
   "separator",

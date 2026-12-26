@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { _subscribeModal, type ModalRequest } from "@/lib/modal";
+import { KeyboardShortcuts } from "./KeyboardShortcuts";
 
 function requestIsCurrent(request: ModalRequest): boolean {
   if (!request.isCurrent) return true;
@@ -130,6 +131,7 @@ export function ModalHost() {
       element.setAttribute("aria-hidden", "true");
     }
     if (req.kind === "prompt") inputRef.current?.select();
+    else if (req.panel === "shortcuts") inputRef.current?.focus();
     else defaultBtnRef.current?.focus(); // focus the safe-default button
 
     return () => {
@@ -155,6 +157,7 @@ export function ModalHost() {
   );
 
   if (!req) return null;
+  const shortcuts = req.kind === "confirm" && req.panel === "shortcuts";
 
   const inputId = `markd-modal-input-${req.id}`;
   const errorId = `markd-modal-error-${req.id}`;
@@ -181,7 +184,7 @@ export function ModalHost() {
       onKeyDown={(e) => e.stopPropagation()}
     >
       <div
-        className={`markd-modal ${req.kind === "confirm" && req.tone ? `tone-${req.tone}` : ""}`}
+        className={`markd-modal ${shortcuts ? "markd-shortcuts" : ""} ${req.kind === "confirm" && req.tone ? `tone-${req.tone}` : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label={req.title}
@@ -216,7 +219,7 @@ export function ModalHost() {
           } else if (e.key === "Escape") {
             e.preventDefault();
             close(req.id, null);
-          } else if (e.key === "Enter" && req.kind === "confirm") {
+          } else if (e.key === "Enter" && req.kind === "confirm" && !shortcuts) {
             // Enter activates the safe default (e.g. Cancel), not a destructive button.
             e.preventDefault();
             close(req.id, req.defaultValue);
@@ -268,7 +271,11 @@ export function ModalHost() {
           </>
         ) : (
           <>
-            <div id={messageId} className="markd-modal-message">{req.message}</div>
+            {shortcuts ? (
+              <KeyboardShortcuts key={req.id} inputRef={inputRef} helpId={messageId} help={req.message} />
+            ) : (
+              <div id={messageId} className="markd-modal-message">{req.message}</div>
+            )}
             <div className="markd-modal-buttons">
               {req.buttons.map((b) => (
                 <button

@@ -4,6 +4,7 @@ import { useState, useCallback, useRef, useMemo, useEffect } from "react";
 import type { JSONContent } from "@tiptap/core";
 import { resolveSaveContent } from "@/lib/markdown-fidelity";
 import { normalizePathKey, samePath } from "@/lib/path-identity";
+import { pathAfterRename } from "@/lib/path-scope";
 
 export interface FileTab {
   id: string;
@@ -272,6 +273,29 @@ export function useFileTabs() {
   const [closedStack, setClosedStack] = useState<ClosedTab[]>(() => loadClosedStack());
   const closedStackRef = useRef(closedStack);
   closedStackRef.current = closedStack;
+
+  // A single native rename moves the whole subtree, including unhydrated
+  // tabs. Publish one snapshot so persistence never sees a half-moved tree.
+  const applyRename = useCallback((from: string, to: string, newName: string) => {
+    const move = <T extends Pick<FileTab, "filePath" | "fileName">>(tab: T): T => {
+      const filePath = pathAfterRename(tab.filePath, from, to);
+      if (!filePath) return tab;
+      return { ...tab, filePath, fileName: samePath(tab.filePath, from) ? newName : tab.fileName };
+    };
+    const updated = tabsRef.current.map(tab => {
+      const moved = move(tab);
+      if (moved !== tab) advanceTabRevision(tab.id);
+      return moved;
+    });
+    tabsRef.current = updated;
+    setTabs(updated);
+    queueMicrotask(() => persistTabs(tabsRef.current, activeTabIdRef.current));
+    setClosedStack(prev => {
+      const next = prev.map(move);
+      persistClosedStack(next);
+      return next;
+    });
+  }, [advanceTabRevision]);
 
   const registerGetMarkdown = useCallback((fn: () => string) => {
     getMarkdownRef.current = fn;
@@ -770,6 +794,7 @@ export function useFileTabs() {
     adoptSaveAs,
     getActiveTabId,
     updateTabPath,
+    applyRename,
     switchTab,
     openInTab,
     newTab,

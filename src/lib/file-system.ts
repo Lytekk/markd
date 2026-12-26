@@ -22,7 +22,7 @@ function isMarkdownFile(name: string): boolean {
 }
 
 export type DiskVersion = { kind: "existing"; content: string } | { kind: "missing" };
-export type WriteResult = true | false | "conflict";
+export type WriteResult = boolean | "conflict" | "wsl-permissions";
 export type SaveAsResult =
   | { status: "saved"; path: string; name: string }
   | { status: Exclude<SaveOutcome, "written"> };
@@ -101,6 +101,7 @@ async function tauriSaveFile(path: string, content: string, expected: DiskVersio
     await invoke("write_file", { path, content, expected });
     return true;
   } catch (error) {
+    if (String(error).includes("MARKD_WSL_PERMISSIONS")) return "wsl-permissions";
     return String(error).includes("MARKD_DISK_CONFLICT") ? "conflict" : false;
   }
 }
@@ -149,7 +150,7 @@ async function writePickedFile(selected: string, content: string, guard: SaveAsG
     publishing.add(key);
     try {
       const ok = await tauriSaveFile(path, content, version);
-      if (ok !== true) return { status: ok === "conflict" ? "conflict" : "failed" };
+      if (ok !== true) return { status: ok === false ? "failed" : ok };
       if (source && version.kind === "existing") source.published(version.content, content);
       // The bytes landed. The owner separately decides whether its live
       // revision is still the one that was written.
@@ -319,7 +320,7 @@ async function browserSaveFileAs(
     const stale = checkTarget(guard, path);
     if (stale) return stale;
     const ok = await browserSaveFile(content, { kind: "existing", content: expected }, handle);
-    if (ok !== true) return { status: ok === "conflict" ? "conflict" : "failed" };
+    if (ok !== true) return { status: ok === false ? "failed" : ok };
     source?.published(expected, content);
     return { status: "saved", path, name: path };
   });

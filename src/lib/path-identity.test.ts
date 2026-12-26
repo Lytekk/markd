@@ -28,6 +28,15 @@ describe("normalizePathKey", () => {
     );
   });
 
+  it("treats both Windows WSL servers as one distro without collapsing distinct files", () => {
+    const path = "\\\\wsl$\\Ubuntu\\home\\me\\Notes.md";
+    expect(samePath(path, "\\\\?\\UNC\\WSL.LOCALHOST\\ubuntu\\home\\me\\Notes.md")).toBe(true);
+    expect(samePath(path, "\\\\wsl.localhost\\Ubuntu\\home\\me\\notes.md")).toBe(false);
+    expect(samePath(path, "\\\\wsl.localhost\\Debian\\home\\me\\Notes.md")).toBe(false);
+    expect(samePath(path, "\\\\wsl$.test\\Ubuntu\\home\\me\\Notes.md")).toBe(false);
+    expect(samePath(path, "\\\\host\\Ubuntu\\home\\me\\Notes.md")).toBe(false);
+  });
+
   it("does not mistake a POSIX path with a doubled slash for a UNC share", () => {
     // A leading "//" is legal on POSIX and collapses to "/". Reading it as a
     // Windows UNC share folded the case of the first two segments, so two

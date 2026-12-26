@@ -1,3 +1,4 @@
+import { shortcut, appShortcut } from "@/lib/keyboard-shortcuts";
 import { applySourceCommand, type SourceCommand } from "@/lib/source-commands";
 import type { CommandProps } from "@tiptap/core";
 import { sourceSelectionForSnapshot, renderedStateForSnapshot } from "@/lib/edit-selection";
@@ -60,7 +61,8 @@ import {
   shouldPromptForDeletion,
 } from "@/lib/file-change";
 import { samePath } from "@/lib/path-identity";
-import { isPathInside } from "@/lib/path-scope";
+import { isPathInside, pathAfterRename } from "@/lib/path-scope";
+import { refreshImageSources } from "@/lib/resolved-image";
 import {
   saveOutcomeMessage,
   shouldRetrySupersededActiveSave,
@@ -73,7 +75,7 @@ import {
   type RestoreFailureCounts,
   type RestoreFailureKind,
 } from "@/lib/restore-failure";
-import { confirmModal, isModalOpen, messageModal, promptModal } from "@/lib/modal";
+import { confirmModal, isModalOpen, keyboardShortcutsModal, messageModal, promptModal } from "@/lib/modal";
 import { normalizeUrl, wordRangeAt } from "@/lib/links";
 import { splitFrontmatter } from "@/lib/frontmatter";
 import {
@@ -137,6 +139,7 @@ export function App() {
   const [heldModifier, setHeldModifier] = useState<"ctrl" | "alt" | null>(null);
   const [findReplaceOpen, setFindReplaceOpen] = useState(false);
   const [findReplaceShowReplace, setFindReplaceShowReplace] = useState(false);
+  const paletteOrigin = useRef<HTMLElement | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [tabSwitcherOpen, setTabSwitcherOpen] = useState(false);
   const [snippetPickerOpen, setSnippetPickerOpen] = useState(false);
@@ -154,7 +157,7 @@ export function App() {
   const { fullWidth, toggleFullWidth } = useFullWidth();
   const { lineNumbers, toggleLineNumbers } = useLineNumbers();
   const { zoom, zoomIn, zoomOut, resetZoom } = useZoom();
-  const { recentFiles, addRecentFile, removeRecentFile } = useRecentFiles();
+  const { recentFiles, addRecentFile, removeRecentFile, renameRecentFiles } = useRecentFiles();
   const fileTabs = useFileTabs();
   const fileState = useFileState(fileTabs);
 
@@ -188,6 +191,18 @@ export function App() {
     };
   }, [sidebarCollapsed]);
   const bufferLoadGuardRef = useRef(createLatestRequestGuard());
+  const pendingRename = useRef<{ from: string; to: string } | null>(null);
+  const isMoving = useCallback((path: string) => {
+    const move = pendingRename.current;
+    return !!move && (isPathInside(path, move.from) || isPathInside(path, move.to));
+  }, []);
+  const blockedByRename = useCallback(() => {
+    if (!pendingRename.current) return false;
+    void messageModal("A rename is in progress. Try again when it finishes.", {
+      title: "Rename in Progress", kind: "info",
+    });
+    return true;
+  }, []);
   // Stable mirrors let asynchronous callbacks and TipTap transactions operate
   // on the current buffer rather than a render-time closure.
   const fileTabsRef = useRef(fileTabs);
@@ -296,6 +311,11 @@ export function App() {
       }, REVERT_CHECK_MS);
     },
     editorProps: {
+      // Claim these before TipTap's keymaps. Returning true skips the
+      // editor command but still bubbles to the app's window listener.
+      // Shift+S strikes text, Shift+E can fall through to inline code,
+      // and physical Ctrl+H on macOS can delete the selection.
+      handleKeyDown: (_view, event) => appShortcut(event) !== null,
       // Keep the caret line comfortably off the viewport edges (a bit of scroll
       // room — thin lines especially) instead of jamming against top/bottom.
       scrollThreshold: 120,
@@ -460,7 +480,13 @@ export function App() {
     fileTabs.registerIsClean,
   ]);
 
-  // Capture the saved-state doc whenever savedContent changes (open / save /
+  // A first save can append a final newline without modifying the
+  // editor or its undo history. Bind this exception to that disk version.
+  useEffect(() => {
+    if (editor && !fileState.isDirty) rememberSavedView(editHistoryRef.current, fileState.savedContent);
+  }, [editor, fileState.isDirty, fileState.savedContent, fileState.openCount, fileTabs.activeTabId]);
+
+  // Capture the saved-state doc whenever the baseline changes (open / save /
   // tab switch). When the editor currently HOLDS the saved state, share its
   // doc — reference lineage keeps doc.eq cheap on every revert check. When a
   // dirty tab arrives, the saved state is not in the editor, so reconstruct
@@ -469,9 +495,6 @@ export function App() {
     if (!editor) return;
     const { frontmatter, body } = splitFrontmatter(fileState.savedContent);
     savedFrontmatterRef.current = textareaText(frontmatter);
-    // A first save can append a final newline without modifying the
-    // editor or its undo history. Bind this exception to that disk version.
-    if (!fileState.isDirty) rememberSavedView(editHistoryRef.current, fileState.savedContent);
     // A clean rendered buffer IS the saved state — that is what clean means —
     // so share the editor's own doc without asking. Source mode is the exception
     // after a save because its textarea advances while the detached editor does not.
@@ -486,14 +509,26 @@ export function App() {
     // parse: the saved state genuinely is not in the editor then.
     // The rendered editor can be shared only when it is both visible and clean.
     // In Source mode it intentionally trails the textarea even after a save.
-    const savedDoc = fileState.isDirty || sourceModeRef.current
+    // Sample dirty state at load/publication. Typing the first character
+    // doesn't change the baseline and must not reparse the entire file.
+    const savedDoc = fileStateRef.current.isDirty || sourceModeRef.current
       ? parseSavedDoc(editor, body)
       : editor.state.doc;
     savedDocRef.current = savedDoc;
     // Reuse that authoritative saved document for the delta baseline instead
     // of parsing savedContent a second time in a separate effect.
     setStatsBaseline(savedDoc ? computeDocumentTextStats(savedDoc) : null);
-  }, [editor, fileState.savedContent, fileState.isDirty]);
+  }, [editor, fileState.savedContent, fileState.openCount, fileTabs.activeTabId]);
+
+  // A parent move or Save As changes the base URL without a document load.
+  useEffect(() => {
+    if (!editor || !fileState.filePath) return;
+    const dir = parentPath(fileState.filePath);
+    if (dir !== fileDirRef.current) {
+      fileDirRef.current = dir;
+      refreshImageSources(editor, dir);
+    }
+  }, [editor, fileState.filePath]);
 
   // Track recent files when files are opened/saved
   useEffect(() => {
@@ -556,7 +591,7 @@ export function App() {
   const openLoadedFile = useCallback((name: string, path: string, content: string) => {
     const ft = fileTabsRef.current;
     const fs = fileStateRef.current;
-    if (isSaveAsPending(path)) return;
+    if (isSaveAsPending(path) || isMoving(path)) return;
     const existing = ft.getTabsSnapshot().find((tab) => samePath(tab.filePath, path));
     if (existing?.isHydrated) {
       const switched = ft.switchTab(existing.id);
@@ -566,7 +601,7 @@ export function App() {
     const { tab } = ft.openInTab(name, path, content);
     if (!tab.isHydrated) ft.hydrateTab(tab.id, content);
     void fs.handleOpenByPath(path, content);
-  }, []);
+  }, [isMoving]);
 
   // Startup owner: restore persisted tabs from disk, then open the file the OS
   // handed us (CLI argument / file association).
@@ -738,6 +773,7 @@ export function App() {
     let cancelled = false;
 
     const openPath = async (filePath: string) => {
+      if (isMoving(filePath)) return;
       const ft = fileTabsRef.current;
       const fs = fileStateRef.current;
       const request = bufferLoadGuardRef.current.begin();
@@ -806,7 +842,7 @@ export function App() {
     })();
 
     return () => { cancelled = true; unlisten?.(); };
-  }, [editor, openLoadedFile]);
+  }, [editor, isMoving, openLoadedFile]);
 
   const pendingModeScrollRef = useRef<{
     tabId: string;
@@ -1219,6 +1255,7 @@ export function App() {
       // click then snapshots that old buffer into the wrong tab. The request
       // guard also makes an older slow/UNC read inert after a newer selection.
       if (!target.isHydrated && target.filePath) {
+        if (isMoving(target.filePath)) return;
         try {
           const revision = fileTabsRef.current.getTabRevision(target.id);
           const content = await readFileByPath(target.filePath);
@@ -1260,10 +1297,11 @@ export function App() {
         if (el) el.scrollTop = switched.scrollTop;
       });
     },
-    [],
+    [isMoving],
   );
 
   const saveActiveTab = useCallback(async (saveAs = false): Promise<boolean> => {
+    if (blockedByRename()) return false;
     const ft = fileTabsRef.current;
     const fs = fileStateRef.current;
     const tabId = ft.getActiveTabId();
@@ -1340,7 +1378,7 @@ export function App() {
     } finally {
       if (activeSaveOwnerRef.current === owner) activeSaveOwnerRef.current = null;
     }
-  }, []);
+  }, [blockedByRename]);
   const saveActiveTabAs = useCallback(() => saveActiveTab(true), [saveActiveTab]);
 
   // The user's choice must apply to the bytes at prompt time. In particular
@@ -1356,12 +1394,13 @@ export function App() {
   }, []);
 
   const closeBlockedByWrite = useCallback((tabId?: string) => {
+    if (blockedByRename()) return true;
     if (!fileStateRef.current.hasPendingWrites(tabId)) return false;
     void messageModal("A save is still in progress. Close again after it finishes.", {
       title: "Save in Progress", kind: "info",
     });
     return true;
-  }, []);
+  }, [blockedByRename]);
 
   /** Ask before a reload throws away unsaved edits. True means go ahead. */
   const confirmDiscardForReload = useCallback(async (candidates: FileTab[]): Promise<boolean> => {
@@ -1392,6 +1431,7 @@ export function App() {
   const saveInactiveTab = useCallback(async (
     tab: FileTab, revision: number, stillRequested: () => boolean = () => true,
   ): Promise<boolean> => {
+    if (blockedByRename()) return false;
     const ft = fileTabsRef.current;
     const live = () => ft.getTabsSnapshot().find((t) => t.id === tab.id);
     const isCurrent = () => stillRequested() && ft.getActiveTabId() !== tab.id &&
@@ -1412,7 +1452,7 @@ export function App() {
       return false;
     }
     return isCurrent() && ft.markTabSaved(tab.id, { ...result.saved, expectedRevision: revision });
-  }, []);
+  }, [blockedByRename]);
 
   const handleCloseTab = useCallback(
     (tabId: string, options: CloseTabOptions = {}) => withAutoSavePaused(async () => {
@@ -1875,8 +1915,9 @@ export function App() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isModalOpen()) return;
-      if (e.ctrlKey || e.metaKey) {
-        if (e.key === "F3") {
+      const action = appShortcut(e);
+      if (action !== null) {
+        if (action === "findSelection") {
           e.preventDefault();
           // Ctrl+F3: search the selection / word under the caret — from the
           // textarea in source mode, from the PM doc in rendered mode.
@@ -1917,20 +1958,20 @@ export function App() {
           return;
         }
 
-        const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-        switch (key) {
-          case "s":
+        switch (action) {
+          case "save":
             e.preventDefault();
-            if (e.shiftKey) {
-              // Ctrl+Shift+S: save the active document under a new path.
-              void saveActiveTabAs();
-            } else {
-              void saveActiveTab();
-            }
+            void saveActiveTab();
             break;
-          case "r":
+          case "saveAs":
             e.preventDefault();
-            if (e.shiftKey) {
+            void saveActiveTabAs();
+            break;
+          case "reload":
+          case "reloadAll":
+            e.preventDefault();
+            if (blockedByRename()) break;
+            if (action === "reloadAll") {
               // Ctrl+Shift+R: reload all tabs from disk
               void withAutoSavePaused(async () => {
                 if (!(await confirmDiscardForReload(fileTabsRef.current.getTabsSnapshot()))) return;
@@ -1991,67 +2032,64 @@ export function App() {
               }
             }
             break;
-          case "o":
+          case "open":
             e.preventDefault();
             void handleOpenFile();
             break;
-          case "n":
+          case "newTab":
+          case "newFile":
             e.preventDefault();
             handleNewTab();
             break;
-          case "\\":
+          case "sidebar":
             e.preventDefault();
             setSidebarCollapsed((c) => !c);
             break;
-          case "f":
+          case "find":
             e.preventDefault();
             setFindReplaceShowReplace(false);
             setFindReplaceOpen(true);
             window.dispatchEvent(new Event("markd:find-focus"));
             break;
-          case "h":
+          case "replace":
             e.preventDefault();
             setFindReplaceShowReplace(true);
             setFindReplaceOpen(true);
             break;
-          case "/":
+          case "source":
             e.preventDefault();
             handleToggleSource();
             break;
-          case "w":
+          case "closeTab":
             e.preventDefault();
-            if (e.shiftKey) {
-              handleCloseAllTabs();
-            } else {
-              handleCloseTab(fileTabs.activeTabId);
-            }
+            handleCloseTab(fileTabs.activeTabId);
             break;
-          case "Tab":
+          case "closeAll":
             e.preventDefault();
-            cycleTab(e.shiftKey ? -1 : 1);
+            handleCloseAllTabs();
             break;
-          case "t":
+          case "nextTab":
+          case "prevTab":
             e.preventDefault();
-            if (e.shiftKey) {
-              void handleReopenClosedTab();
-            } else {
-              handleNewTab();
-            }
+            cycleTab(action === "prevTab" ? -1 : 1);
             break;
-          case "=":
-          case "+":
+          case "reopen":
+            e.preventDefault();
+            void handleReopenClosedTab();
+            break;
+          case "zoomIn":
             e.preventDefault();
             zoomIn();
             break;
-          case "-":
+          case "zoomOut":
             e.preventDefault();
             zoomOut();
             break;
-          case "0":
+          case "zoomReset":
             e.preventDefault();
             resetZoom();
             break;
-          case " ":
+          case "snippet":
             // Ctrl+Space: snippet picker. Guard IME composition (Ctrl+Space also
             // toggles some input methods) so we don't fight it. Capture the source
             // textarea caret now, before the picker steals focus.
@@ -2063,52 +2101,42 @@ export function App() {
             }
             setSnippetPickerOpen((o) => !o);
             break;
-          case "k":
+          case "link":
             e.preventDefault();
             void handleEditLink();
             break;
-          case "e":
-            // Ctrl+Shift+E: quick-switch tabs. Bare Ctrl+E stays TipTap's inline
-            // code (Mod-e) — only the Shift variant opens the switcher, and PM has
-            // no Mod-Shift-e binding so there's no double-fire. No-op for 1 tab.
-            if (e.shiftKey) {
-              if (fileTabsRef.current.tabs.length <= 1) break;
-              e.preventDefault();
-              setTabSwitcherOpen((o) => !o);
-            }
+          case "switchTab":
+            if (fileTabsRef.current.tabs.length <= 1) break;
+            e.preventDefault();
+            setTabSwitcherOpen((o) => !o);
             break;
-          case "p":
-            // Ctrl+Shift+P only — bare Ctrl+P stays the webview's native print.
-            if (e.shiftKey) {
-              e.preventDefault();
-              setCommandPaletteOpen((o) => !o);
-            }
+          case "palette":
+            e.preventDefault();
+            paletteOrigin.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+            setCommandPaletteOpen((o) => !o);
             break;
+          case "files":
+          case "outline":
+            e.preventDefault();
+            setSidebarTab(action);
+            setSidebarCollapsed(false);
+            break;
+          case "next":
+          case "previous":
+            e.preventDefault();
+            if (action === "previous") searchBackendRef.current?.findPrevious();
+            else searchBackendRef.current?.findNext();
+            break;
+          default:
+            // New app bindings must have a handler before they can be listed.
+            return action satisfies never;
         }
-      }
-
-      if (e.altKey && !e.ctrlKey) {
-        if (e.key === "1") {
-          e.preventDefault();
-          setSidebarTab("files");
-          setSidebarCollapsed(false);
-        } else if (e.key === "2") {
-          e.preventDefault();
-          setSidebarTab("outline");
-          setSidebarCollapsed(false);
-        }
-      }
-
-      if (e.key === "F3") {
-        e.preventDefault();
-        const backend = searchBackendRef.current;
-        if (e.shiftKey) backend?.findPrevious();
-        else backend?.findNext();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
+    blockedByRename,
     saveActiveTab,
     saveActiveTabAs,
     confirmDiscardForReload,
@@ -2187,11 +2215,11 @@ export function App() {
       ) return;
       autoSavePause = fileStateRef.current.pauseAutoSave();
     };
-    const resumeWatcherAutoSave = () => {
+    const resumeWatcherAutoSave = (mode: "restart" | "unchanged" = "restart") => {
       if (!autoSavePause) return;
       const pause = autoSavePause;
       autoSavePause = null;
-      fileStateRef.current.resumeAutoSave(pause);
+      fileStateRef.current.resumeAutoSave(pause, mode);
     };
     const cancelWatcherAutoSavePause = () => {
       if (!autoSavePause) return;
@@ -2242,7 +2270,7 @@ export function App() {
     };
 
     async function check() {
-      if (cancelled) return;
+      if (cancelled || !samePath(fileStateRef.current.getCurrentState().filePath, filePath)) return;
       // Stop a due autosave before the asynchronous disk read. Otherwise local
       // dirty bytes can overwrite the external version while its prompt is
       // still being prepared.
@@ -2377,7 +2405,7 @@ export function App() {
           pauseWatcherAutoSave();
           fileChangePromptCoordinatorRef.current.acquire(watcherOwner, retryCurrentCheck);
         } else {
-          resumeWatcherAutoSave();
+          resumeWatcherAutoSave("unchanged");
         }
         return;
       }
@@ -2717,7 +2745,7 @@ export function App() {
         return;
       }
       const root = fileStateRef.current.getCurrentState().dirRoot;
-      if (!root) return;
+      if (!root || blockedByRename()) return;
       const showError = (msg: string) =>
         confirmModal({
           title: "File operation failed",
@@ -2761,19 +2789,42 @@ export function App() {
           if (next == null || next.trim() === entry.name) return;
           const finalName = entry.kind === "file" ? ensureMdExtension(next.trim()) : next.trim();
           const newPath = joinPath(parentPath(entry.path), finalName);
-          await renamePath(entry.path, newPath);
-          const liveFileState = fileStateRef.current.getCurrentState();
+          const fs = fileStateRef.current;
           const ft = fileTabsRef.current;
-          if (samePath(liveFileState.filePath, entry.path)) {
-            fileStateRef.current.updateActiveFilePath(newPath, finalName);
-            ft.updateTabPath(ft.getActiveTabId(), newPath, finalName);
-          } else {
-            const tab = ft.getTabsSnapshot().find((candidate) =>
-              samePath(candidate.filePath, entry.path)
-            );
-            if (tab) ft.updateTabPath(tab.id, newPath, finalName);
+          const prompts = fileChangePromptCoordinatorRef.current;
+          if (fs.hasPendingWrites() || prompts.isBusy() || pendingRename.current) {
+            await showError("Another file operation is in progress. Try renaming again when it finishes.");
+            return;
           }
-          await fileStateRef.current.refreshTree();
+          if (ft.getTabsSnapshot().some(tab =>
+            isPathInside(tab.filePath, newPath) && !isPathInside(tab.filePath, entry.path)
+          )) {
+            await showError("The destination is already open in another tab.");
+            return;
+          }
+          // Reserve both names until all owners have moved. A watcher may
+          // see a deletion before the native rename acknowledgement arrives.
+          const owner = Symbol("rename");
+          prompts.acquire(owner, () => {});
+          pendingRename.current = { from: entry.path, to: newPath };
+          const pause = fs.pauseAutoSave("all");
+          bufferLoadGuardRef.current.invalidate();
+          try {
+            await renamePath(entry.path, newPath);
+            const live = fs.getCurrentState();
+            const moved = pathAfterRename(live.filePath, entry.path, newPath);
+            if (moved) {
+              fs.updateActiveFilePath(moved, samePath(live.filePath, entry.path) ? finalName : live.fileName);
+            }
+            ft.applyRename(entry.path, newPath, finalName);
+            renameRecentFiles(entry.path, newPath, finalName);
+          } finally {
+            bufferLoadGuardRef.current.invalidate();
+            pendingRename.current = null;
+            prompts.release(owner);
+            fs.resumeAutoSave(pause, "unchanged");
+          }
+          await fs.refreshTree();
         } else if (action === "delete" && entry) {
           const choice = await confirmModal({
             title: "Delete",
@@ -2805,7 +2856,7 @@ export function App() {
         await showError(e instanceof Error ? e.message : String(e));
       }
     },
-    [handleFileSelectWithTabs],
+    [handleFileSelectWithTabs, blockedByRename, renameRecentFiles],
   );
 
   const handleCloseFindReplace = useCallback(() => {
@@ -2846,7 +2897,7 @@ export function App() {
           <button
             className="markd-tab-sidebar-toggle"
             onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
-            title={`${sidebarCollapsed ? "Show" : "Hide"} Sidebar (Ctrl+\\)`}
+            title={`${sidebarCollapsed ? "Show" : "Hide"} Sidebar (${shortcut("sidebar")})`}
             aria-label="Sidebar"
             aria-controls="markd-sidebar"
             aria-expanded={!sidebarCollapsed}
@@ -2990,32 +3041,38 @@ export function App() {
         open={commandPaletteOpen}
         onClose={() => setCommandPaletteOpen(false)}
         commands={[
-          { id: "new", label: "New File", hint: "Ctrl+N", keywords: "create blank", run: handleNewTab },
-          { id: "new-tab", label: "New Tab", hint: "Ctrl+T", run: handleNewTab },
-          { id: "switch-tab", label: "Switch Tab…", hint: "Ctrl+Shift+E", keywords: "go to file quick open buffer change", run: () => setTabSwitcherOpen(true) },
-          { id: "insert-snippet", label: "Insert Snippet…", hint: "Ctrl+Space", keywords: "template shortcut macro abbreviation typed", run: () => setSnippetPickerOpen(true) },
+          { id: "new", label: "New File", hint: shortcut("newFile"), keywords: "create blank", run: handleNewTab },
+          { id: "new-tab", label: "New Tab", hint: shortcut("newTab"), run: handleNewTab },
+          { id: "switch-tab", label: "Switch Tab…", hint: shortcut("switchTab"), keywords: "go to file quick open buffer change", run: () => setTabSwitcherOpen(true) },
+          { id: "insert-snippet", label: "Insert Snippet…", hint: shortcut("snippet"), keywords: "template shortcut macro abbreviation typed", run: () => setSnippetPickerOpen(true) },
           { id: "manage-snippets", label: "Manage Snippets…", keywords: "customize edit add delete snippet template shortcut", run: () => { setSnippetManagerAdd(false); setSnippetManagerOpen(true); } },
-          { id: "open", label: "Open File…", hint: "Ctrl+O", keywords: "load", run: handleOpenFile },
+          { id: "open", label: "Open File…", hint: shortcut("open"), keywords: "load", run: handleOpenFile },
           { id: "open-folder", label: "Open Folder…", keywords: "directory workspace", run: fileState.handleOpenFolder },
-          { id: "save", label: "Save", hint: "Ctrl+S", run: saveActiveTab },
-          { id: "save-as", label: "Save As…", hint: "Ctrl+Shift+S", run: saveActiveTabAs },
-          { id: "reopen-tab", label: "Reopen Closed Tab", hint: "Ctrl+Shift+T", keywords: "restore", run: handleReopenClosedTab },
-          { id: "close-tab", label: "Close Tab", hint: "Ctrl+W", run: () => handleCloseTab(fileTabs.activeTabId) },
-          { id: "close-all", label: "Close All Tabs", hint: "Ctrl+Shift+W", run: handleCloseAllTabs },
-          { id: "find", label: "Find", hint: "Ctrl+F", keywords: "search", run: () => { setFindReplaceShowReplace(false); setFindReplaceOpen(true); window.dispatchEvent(new Event("markd:find-focus")); } },
-          { id: "replace", label: "Find and Replace", hint: "Ctrl+H", keywords: "search substitute", run: () => { setFindReplaceShowReplace(true); setFindReplaceOpen(true); } },
-          { id: "link", label: "Add / Edit Link", hint: "Ctrl+K", keywords: "url href hyperlink anchor", run: handleEditLink },
-          { id: "toggle-source", label: "Toggle Source / Rendered View", hint: "Ctrl+/", keywords: "markdown raw code", run: handleToggleSource },
+          { id: "save", label: "Save", hint: shortcut("save"), run: saveActiveTab },
+          { id: "save-as", label: "Save As…", hint: shortcut("saveAs"), run: saveActiveTabAs },
+          { id: "reopen-tab", label: "Reopen Closed Tab", hint: shortcut("reopen"), keywords: "restore", run: handleReopenClosedTab },
+          { id: "close-tab", label: "Close Tab", hint: shortcut("closeTab"), run: () => handleCloseTab(fileTabs.activeTabId) },
+          { id: "close-all", label: "Close All Tabs", hint: shortcut("closeAll"), run: handleCloseAllTabs },
+          { id: "find", label: "Find", hint: shortcut("find"), keywords: "search", run: () => { setFindReplaceShowReplace(false); setFindReplaceOpen(true); window.dispatchEvent(new Event("markd:find-focus")); } },
+          { id: "replace", label: "Find and Replace", hint: shortcut("replace"), keywords: "search substitute", run: () => { setFindReplaceShowReplace(true); setFindReplaceOpen(true); } },
+          { id: "link", label: "Add / Edit Link", hint: shortcut("link"), keywords: "url href hyperlink anchor", run: handleEditLink },
+          { id: "toggle-source", label: "Toggle Source / Rendered View", hint: shortcut("source"), keywords: "markdown raw code", run: handleToggleSource },
           { id: "toggle-theme", label: "Toggle Theme (Day / Night)", keywords: "dark light appearance", run: handleThemeToggle },
           { id: "full-width", label: "Toggle Full Width", keywords: "column wide narrow", run: toggleFullWidth },
           { id: "line-numbers", label: "Toggle Line Numbers", keywords: "gutter", run: toggleLineNumbers },
-          { id: "sidebar", label: "Toggle Sidebar", hint: "Ctrl+\\", keywords: "files outline panel", run: () => setSidebarCollapsed((c) => !c) },
+          { id: "sidebar", label: "Toggle Sidebar", hint: shortcut("sidebar"), keywords: "files outline panel", run: () => setSidebarCollapsed((c) => !c) },
           { id: "focus-mode", label: "Toggle Focus Mode", keywords: "zen distraction-free dim", run: () => setFocusMode((f) => !f) },
           { id: "export-html", label: "Export as HTML…", keywords: "save download", run: handleExportHtml },
           { id: "export-pdf", label: "Export as PDF…", keywords: "print save download", run: exportAsPdf },
-          { id: "zoom-in", label: "Zoom In", hint: "Ctrl+=", run: zoomIn },
-          { id: "zoom-out", label: "Zoom Out", hint: "Ctrl+-", run: zoomOut },
-          { id: "zoom-reset", label: "Reset Zoom", hint: "Ctrl+0", run: resetZoom },
+          { id: "zoom-in", label: "Zoom In", hint: shortcut("zoomIn"), run: zoomIn },
+          { id: "zoom-out", label: "Zoom Out", hint: shortcut("zoomOut"), run: zoomOut },
+          { id: "zoom-reset", label: "Reset Zoom", hint: shortcut("zoomReset"), run: resetZoom },
+          { id: "shortcuts", label: "Keyboard Shortcuts", keywords: "help hotkeys keys bindings", run: () => {
+            // The palette input disappears in this commit. Let the dialog
+            // restore the original editor or control instead of that input.
+            paletteOrigin.current?.focus({ preventScroll: true });
+            keyboardShortcutsModal();
+          } },
           ...(editor
             ? [
                 { id: "h1", label: "Heading 1", keywords: "title section", run: () => runEditingCommand("Heading 1", () => { editor.chain().focus().toggleHeading({ level: 1 }).run(); }) },

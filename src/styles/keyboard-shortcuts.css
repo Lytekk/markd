@@ -1,0 +1,78 @@
+.markd-modal.markd-shortcuts {
+  box-sizing: border-box;
+  width: min(760px, calc(100vw - 40px));
+  height: min(740px, calc(100vh - 40px));
+  overflow: auto;
+  font-size: 13px;
+}
+.markd-shortcuts .markd-modal-title { font-size: 18px; }
+.markd-shortcut-filter {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+.markd-shortcut-filter input { min-width: 0; }
+.markd-shortcut-filter input::placeholder { color: var(--text-color); opacity: 0.72; }
+.markd-shortcut-filter [role="status"] {
+  flex: none;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.markd-shortcut-list {
+  --shortcut-header-height: 40px;
+  flex: 1;
+  overflow: auto;
+  min-height: 78px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  overscroll-behavior: contain;
+  scroll-padding-top: calc(var(--shortcut-header-height) + 1px);
+}
+.markd-shortcuts table {
+  border-spacing: 0;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+}
+.markd-shortcuts :is(th, td) {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-color);
+  text-align: left;
+  vertical-align: middle;
+}
+.markd-shortcuts thead th {
+  box-sizing: border-box;
+  height: var(--shortcut-header-height);
+  line-height: 1.4;
+  position: sticky;
+  top: 0;
+  background: var(--bg-color);
+  font-weight: 600;
+  z-index: 1;
+}
+.markd-shortcuts thead th:first-child { width: 32%; }
+.markd-shortcuts thead th:nth-child(2) { width: 34%; }
+.markd-shortcuts tbody th { font-weight: 500; }
+.markd-shortcuts tbody tr:last-child > * { border-bottom: none; }
+.markd-shortcuts tbody tr:is(:hover, :focus) { background: var(--item-hover-bg-color); }
+.markd-shortcuts :is(input, button, tr):focus-visible {
+  outline: 2px solid var(--primary-color, currentColor);
+  outline-offset: -2px;
+}
+.markd-shortcuts kbd {
+  display: inline-block;
+  white-space: nowrap;
+  font: 12px/1.5 var(--monospace);
+  padding: 1px 5px;
+  margin: 1px 4px 1px 0;
+  border: 1px solid var(--border-color);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--input-bg, rgba(127, 127, 127, 0.08));
+}
+.markd-shortcut-help { font-size: 12px; }
+.markd-shortcuts .markd-modal-buttons { margin: 0; }
+@media (max-height: 540px) {
+  .markd-modal.markd-shortcuts { padding: 12px; gap: 8px; height: calc(100vh - 20px); }
+}

@@ -1,5 +1,6 @@
 import { useState, useCallback } from "react";
 import { samePath } from "@/lib/path-identity";
+import { pathAfterRename } from "@/lib/path-scope";
 
 export interface RecentFile {
   name: string;
@@ -58,5 +59,17 @@ export function useRecentFiles() {
     setRecentFiles([]);
   }, []);
 
-  return { recentFiles, addRecentFile, removeRecentFile, getRecentFiles, clearRecentFiles };
+  const renameRecentFiles = useCallback((from: string, to: string, newName: string) => {
+    setRecentFiles(prev => {
+      const moved = prev.map(file => {
+        const path = pathAfterRename(file.path, from, to);
+        return path ? { ...file, path, name: samePath(file.path, from) ? newName : file.name } : file;
+      });
+      const updated = moved.filter((file, i) => moved.findIndex(other => samePath(other.path, file.path)) === i);
+      persistRecentFiles(updated);
+      return updated;
+    });
+  }, []);
+
+  return { recentFiles, addRecentFile, removeRecentFile, getRecentFiles, clearRecentFiles, renameRecentFiles };
 }

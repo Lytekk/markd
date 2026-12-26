@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { shortcut } from "@/lib/keyboard-shortcuts";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Editor as TiptapEditor } from "@tiptap/react";
-import { messageModal } from "@/lib/modal";
+import { keyboardShortcutsModal, messageModal } from "@/lib/modal";
 
 export interface MenuItem {
   label: string;
@@ -97,17 +98,17 @@ export function Menubar(props: MenubarProps) {
     {
       label: "File",
       items: [
-        { label: "New", shortcut: "Ctrl+N", onSelect: onNew },
-        { label: "Open…", shortcut: "Ctrl+O", onSelect: onOpen },
+        { label: "New", shortcut: shortcut("newFile"), onSelect: onNew },
+        { label: "Open…", shortcut: shortcut("open"), onSelect: onOpen },
         { label: "Open Folder…", onSelect: onOpenFolder },
         "separator",
-        { label: "Save", shortcut: "Ctrl+S", onSelect: onSave },
-        { label: "Save As…", shortcut: "Ctrl+Shift+S", onSelect: onSaveAs },
+        { label: "Save", shortcut: shortcut("save"), onSelect: onSave },
+        { label: "Save As…", shortcut: shortcut("saveAs"), onSelect: onSaveAs },
         "separator",
-        { label: "New Tab", shortcut: "Ctrl+T", onSelect: onNewTab },
-        { label: "Close Tab", shortcut: "Ctrl+W", onSelect: onCloseTab },
-        { label: "Next Tab", shortcut: "Ctrl+Tab", onSelect: onNextTab },
-        { label: "Previous Tab", shortcut: "Ctrl+Shift+Tab", onSelect: onPrevTab },
+        { label: "New Tab", shortcut: shortcut("newTab"), onSelect: onNewTab },
+        { label: "Close Tab", shortcut: shortcut("closeTab"), onSelect: onCloseTab },
+        { label: "Next Tab", shortcut: shortcut("nextTab"), onSelect: onNextTab },
+        { label: "Previous Tab", shortcut: shortcut("prevTab"), onSelect: onPrevTab },
         "separator",
         { label: "Export as HTML…", onSelect: onExportHtml },
         { label: "Export as PDF…", onSelect: onExportPdf },
@@ -118,40 +119,40 @@ export function Menubar(props: MenubarProps) {
       items: [
         {
           label: "Undo",
-          shortcut: "Ctrl+Z",
+          shortcut: shortcut("undo"),
           onSelect: () => { focusActive(); editor?.commands.undo(); },
           disabled: !editor?.can().undo(),
         },
         {
           label: "Redo",
-          shortcut: "Ctrl+Shift+Z",
+          shortcut: shortcut("redo"),
           onSelect: () => { focusActive(); editor?.commands.redo(); },
           disabled: !editor?.can().redo(),
         },
         "separator",
         {
           label: "Cut",
-          shortcut: "Ctrl+X",
+          shortcut: shortcut("cut"),
           onSelect: () => clipboard("cut"),
         },
         {
           label: "Copy",
-          shortcut: "Ctrl+C",
+          shortcut: shortcut("copy"),
           onSelect: () => clipboard("copy"),
         },
         {
           label: "Paste",
-          shortcut: "Ctrl+V",
+          shortcut: shortcut("paste"),
           onSelect: () => clipboard("paste"),
         },
         {
           label: "Select All",
-          shortcut: "Ctrl+A",
+          shortcut: shortcut("selectAll"),
           onSelect: () => { focusActive(); if (sourceMode) document.querySelector<HTMLTextAreaElement>(".markd-source-textarea")?.select(); else editor?.commands.selectAll(); },
         },
         "separator",
-        { label: "Find…", shortcut: "Ctrl+F", onSelect: onFind },
-        { label: "Replace…", shortcut: "Ctrl+H", onSelect: onReplace },
+        { label: "Find…", shortcut: shortcut("find"), onSelect: onFind },
+        { label: "Replace…", shortcut: shortcut("replace"), onSelect: onReplace },
       ],
     },
     {
@@ -159,13 +160,13 @@ export function Menubar(props: MenubarProps) {
       items: [
         {
           label: sidebarCollapsed ? "Show Sidebar" : "Hide Sidebar",
-          shortcut: "Ctrl+\\",
+          shortcut: shortcut("sidebar"),
           onSelect: onToggleSidebar,
           checked: !sidebarCollapsed,
         },
         {
           label: "Toggle Source Mode",
-          shortcut: "Ctrl+/",
+          shortcut: shortcut("source"),
           onSelect: onToggleSource,
           checked: sourceMode,
         },
@@ -193,6 +194,7 @@ export function Menubar(props: MenubarProps) {
     {
       label: "Help",
       items: [
+        { label: "Keyboard Shortcuts", onSelect: keyboardShortcutsModal },
         { label: "Check for Updates…", onSelect: onCheckForUpdates },
         "separator",
         {
@@ -208,6 +210,20 @@ export function Menubar(props: MenubarProps) {
   ];
 
   const close = useCallback(() => setOpenIndex(null), []);
+  const focusMenu = useRef<"first" | "last" | null>(null);
+  const restoreTrigger = useCallback(() => {
+    const root = rootRef.current;
+    if (root?.contains(document.activeElement)) {
+      root.querySelector<HTMLButtonElement>(".open .markd-menubar-label")?.focus();
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (openIndex === null || !focusMenu.current) return;
+    const items = rootRef.current?.querySelectorAll<HTMLButtonElement>(".open .markd-menubar-item:enabled");
+    if (items?.length) items[focusMenu.current === "first" ? 0 : items.length - 1]?.focus();
+    focusMenu.current = null;
+  }, [openIndex]);
 
   useEffect(() => {
     if (openIndex === null) return;
@@ -215,7 +231,10 @@ export function Menubar(props: MenubarProps) {
       if (!rootRef.current?.contains(e.target as Node)) close();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") close();
+      if (e.key === "Escape") {
+        restoreTrigger();
+        close();
+      }
     };
     document.addEventListener("mousedown", onDocClick);
     document.addEventListener("keydown", onKey);
@@ -223,11 +242,7 @@ export function Menubar(props: MenubarProps) {
       document.removeEventListener("mousedown", onDocClick);
       document.removeEventListener("keydown", onKey);
     };
-  }, [openIndex, close]);
-
-  const handleTopClick = (i: number) => {
-    setOpenIndex((cur) => (cur === i ? null : i));
-  };
+  }, [openIndex, close, restoreTrigger]);
 
   const handleTopEnter = (i: number) => {
     if (openIndex !== null) setOpenIndex(i);
@@ -235,12 +250,16 @@ export function Menubar(props: MenubarProps) {
 
   const handleSelect = (item: MenuItem) => {
     if (item.disabled || item.children) return;
+    restoreTrigger();
     item.onSelect?.();
     close();
   };
 
   return (
-    <div className="markd-menubar" ref={rootRef} onMouseDown={(e) => e.preventDefault()}>
+    <div className="markd-menubar" ref={rootRef}
+      onMouseDown={(e) => e.preventDefault()}
+      onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) close(); }}
+    >
       {menus.map((menu, i) => (
         <div
           key={menu.label}
@@ -248,7 +267,25 @@ export function Menubar(props: MenubarProps) {
         >
           <button
             className="markd-menubar-label"
-            onClick={() => handleTopClick(i)}
+            type="button"
+            aria-expanded={openIndex === i}
+            onFocus={() => { if (openIndex !== i) close(); }}
+            onKeyDown={e => {
+              if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+              e.preventDefault();
+              const edge = e.key === "ArrowDown" ? "first" : "last";
+              if (openIndex === i) {
+                const items = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(".markd-menubar-item:enabled");
+                if (items?.length) items[edge === "first" ? 0 : items.length - 1]?.focus();
+              } else {
+                focusMenu.current = edge;
+                setOpenIndex(i);
+              }
+            }}
+            onClick={e => {
+              focusMenu.current = e.detail === 0 && openIndex !== i ? "first" : null;
+              setOpenIndex(openIndex === i ? null : i);
+            }}
             onMouseEnter={() => handleTopEnter(i)}
           >
             {menu.label}
@@ -270,7 +307,17 @@ function DropdownList({
   onSelect: (item: MenuItem) => void;
 }) {
   return (
-    <div className="markd-menubar-dropdown">
+    <div className="markd-menubar-dropdown" onKeyDown={e => {
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      e.preventDefault();
+      e.stopPropagation();
+      const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>(
+        ":scope > .markd-menubar-entry > button:enabled",
+      ));
+      const current = buttons.indexOf(e.target as HTMLButtonElement);
+      const next = current + (e.key === "ArrowDown" ? 1 : -1);
+      buttons[(next + buttons.length) % buttons.length]?.focus();
+    }}>
       {items.map((entry, i) => {
         if (entry === "separator") {
           return <div key={`sep-${i}`} className="markd-menubar-separator" />;
@@ -295,17 +342,21 @@ function MenuItemRow({
 
   return (
     <div
-      className={`markd-menubar-item ${item.disabled ? "disabled" : ""}`}
+      className="markd-menubar-entry"
       onMouseEnter={() => hasChildren && setSubmenuOpen(true)}
       onMouseLeave={() => hasChildren && setSubmenuOpen(false)}
-      onClick={() => onSelect(item)}
+      onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setSubmenuOpen(false); }}
     >
-      <span className="markd-menubar-check">{item.checked ? "\u2713" : ""}</span>
-      <span className="markd-menubar-item-label">{item.label}</span>
-      {item.shortcut && (
-        <span className="markd-menubar-shortcut">{item.shortcut}</span>
-      )}
-      {hasChildren && <span className="markd-menubar-chevron">{"\u25B8"}</span>}
+      <button type="button" disabled={item.disabled}
+        className={`markd-menubar-item ${item.disabled ? "disabled" : ""}`}
+        aria-expanded={hasChildren ? submenuOpen : undefined}
+        onClick={() => hasChildren ? setSubmenuOpen(!submenuOpen) : onSelect(item)}
+      >
+        <span className="markd-menubar-check" aria-hidden="true">{item.checked ? "\u2713" : ""}</span>
+        <span className="markd-menubar-item-label">{item.label}</span>
+        {item.shortcut && <span className="markd-menubar-shortcut">{item.shortcut}</span>}
+        {hasChildren && <span className="markd-menubar-chevron" aria-hidden="true">{"\u25B8"}</span>}
+      </button>
       {hasChildren && submenuOpen && item.children && (
         <div className="markd-menubar-submenu">
           <DropdownList items={item.children} onSelect={onSelect} />

@@ -1,6 +1,7 @@
 import { act, cleanup, render, fireEvent } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SourceEditor } from "./SourceEditor";
+import { sourceSyntax } from "@/lib/source-syntax";
 
 const metrics = vi.hoisted(() => ({
   measureLineHeights: vi.fn(() => [27, 27, 216]),
@@ -79,6 +80,40 @@ describe("SourceEditor line-number gutter", () => {
     expect(rows[2]!.style.height).toBe("216px");
   });
 
+  it("recolors bounded groups without losing a match across groups or disturbing the caret", () => {
+    const text = ("**bold** and [link](https://example.org) with *雪* 🚀\n\n").repeat(90);
+    const tokens = sourceSyntax(text);
+    const range = { start: tokens[125]!.start, end: tokens[132]!.end };
+    const props = { onMarkdownChange: vi.fn(), lineNumbers: false, zoom: 100,
+      searchRanges: [range], searchCurrent: 0 };
+    const view = render(<SourceEditor {...props} markdown={text} />);
+    const ta = view.container.querySelector("textarea")!;
+    const backdrop = view.container.querySelector(".markd-source-backdrop")!;
+    const verify = (md: string) => {
+      const spans = sourceSyntax(md);
+      expect(spans.length).toBeGreaterThan(512);
+      expect(backdrop.childElementCount).toBeLessThanOrEqual(Math.ceil(spans.length / 128));
+      const leaves = Array.from(backdrop.querySelectorAll("span")).filter(s => !s.querySelector("span"));
+      expect(leaves.map(s => [s.textContent, s.className])).toEqual(
+        spans.map(s => [md.slice(s.start, s.end), s.className]),
+      );
+      const hits = Array.from(backdrop.querySelectorAll("mark.markd-search-current"));
+      expect(hits.map(m => m.textContent).join("")).toBe(md.slice(range.start, range.end));
+      expect(hits[0]!.parentElement!.parentElement).not.toBe(hits[hits.length - 1]!.parentElement!.parentElement);
+      expect(backdrop.textContent).toBe(md + "\n");
+    };
+    verify(text);
+    view.rerender(<SourceEditor {...props} markdown={text + "q"} />);
+    expect(backdrop.textContent).toBe(text + "q\n");
+    expect(backdrop.querySelector(".source-strong")).toBeNull();
+    ta.setSelectionRange(range.start, range.end);
+    act(() => vi.advanceTimersByTime(60));
+    verify(text + "q");
+    expect(view.container.querySelector("textarea")).toBe(ta);
+    expect([ta.selectionStart, ta.selectionEnd]).toEqual([range.start, range.end]);
+    expect(props.onMarkdownChange).not.toHaveBeenCalled();
+  });
+
   it("remeasures once after content-box width changes settle at a stable clientWidth", () => {
     const { container } = render(
       <SourceEditor
@@ -119,19 +154,25 @@ it("preserves independent source undo and redo across tab switches", () => {
   const onChange = vi.fn();
   const props = { onMarkdownChange: onChange, lineNumbers: false, zoom: 100 };
   const view = render(<SourceEditor {...props} markdown="alpha" history={a} />);
+  let active = a;
+  const display = (history: typeof a, markdown: string) => {
+    active = history;
+    view.rerender(<SourceEditor {...props} markdown={markdown} history={history} />);
+  };
+  onChange.mockImplementation((markdown: string) => display(active, markdown));
   const textarea = () => view.container.querySelector("textarea")!;
   fireEvent.change(textarea(), { target: { value: "alpha edit" } });
-  view.rerender(<SourceEditor {...props} markdown="beta" history={b} />);
+  display(b, "beta");
   fireEvent.change(textarea(), { target: { value: "beta edit" } });
   fireEvent.keyDown(textarea(), { key: "z", ctrlKey: true });
   expect(textarea().value).toBe("beta");
-  view.rerender(<SourceEditor {...props} markdown="alpha edit" history={a} />);
+  display(a, "alpha edit");
   fireEvent.keyDown(textarea(), { key: "z", ctrlKey: true });
   expect(textarea().value).toBe("alpha");
   expect(onChange).toHaveBeenLastCalledWith("alpha");
   fireEvent.keyDown(textarea(), { key: "z", ctrlKey: true });
   expect(textarea().value).toBe("alpha");
-  view.rerender(<SourceEditor {...props} markdown="beta" history={b} />);
+  display(b, "beta");
   fireEvent.keyDown(textarea(), { key: "z", ctrlKey: true, shiftKey: true });
   expect(textarea().value).toBe("beta edit");
   view.unmount();

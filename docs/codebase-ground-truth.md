@@ -51,33 +51,34 @@ double-click → running-build → persisted-scope/asset-scope lifecycle end to 
 | Claim | Source-verified edge |
 |---|---|
 | In Tauri, Active Save, autosave, background Save All, Save As, and HTML export route to `write_file`. | `use-file-state.ts` and `background-tab-save.ts` call `saveToFile`/`saveFileAs`; the native paths in `file-system.ts` send `write_file`; export uses the native save dialog then `write_file`. Browser/dev fallbacks deliberately use File System Access or a blob download instead. |
-| A failed native save has no direct renderer fallback. | `tauriSaveFile` returns `false` on command failure; `writeTextFile` is absent from `file-system.ts`. |
-| Writes use a randomized sibling temporary file and atomic replacement. | `file_ops::write_atomic` uses `tempfile::NamedTempFile::new_in`, preserves existing permissions, writes/syncs, and persists once. No direct-write fallback exists. The Unix parent-directory sync is best-effort: it runs *after* the rename has already published the new contents, so its failure is a durability warning and no longer fails the save. |
-| A save reports what actually happened. | `src/lib/save-outcome.ts` `SaveOutcome` is `written`/`cancelled`/`superseded`/`failed`; `saveFileAs` returns `SaveAsResult` so a cancel is distinguishable from a failed write. `App.saveActiveTab` raises "Save Failed" only for `failed`, including for an untitled document; any remaining foreground `superseded` outcome after an eligible single retry is surfaced as "Saved — Newer Changes Pending." |
+| A failed native save has no direct renderer fallback. | `tauriSaveFile` distinguishes conflicts and WSL permission failures. Other command failures return `false`. |
+| Edits replace through a randomized, synced sibling. | `file_ops::write_atomic` checks the expected bytes, rejects missing or competing files and leaves identical files alone. Windows uses a transaction on supported local volumes. Other replacements have a final race between comparison and rename. Parent-directory sync on Unix is best effort after publication. |
+| A save reports what actually happened. | `SaveOutcome` distinguishes written, cancelled, superseded, conflict, in-use, wsl-permissions and failed. `App.saveActiveTab` reports save failures even for an untitled document. A superseded save still pending after an eligible retry is surfaced as "Saved — Newer Changes Pending." |
 | A write can settle only the buffer/path revision that started it. | `useFileState` captures `contentRevision` and `filePath` before each active write; its queued callback and post-write settlement both reject a changed revision/path as `superseded`. `queueFileWrite` serializes the same normalized path so an older issued write cannot land after newer bytes. `saveBackgroundTab` also receives a caller ownership predicate before writing or returning saved identity. |
 | A superseded foreground Save cannot retry another buffer or reopen Save As. | `App.saveActiveTab` retries once only when `shouldRetrySupersededActiveSave` sees an in-place save, the original tab still active, and `samePath(beforeSave.filePath, current.filePath)`. It then captures the current tab revision and calls `markTabSaved` only while that tab remains active. A switched, detached, renamed, pathless, or newly edited buffer stays unsaved rather than being written through the shared active hook. |
-| Watcher classification cannot race autosave over an unseen external version. | `pauseAutoSave` cancels the due timer while a file-change check/prompt owns the path; both the timer callback and its queued writer recheck the pause token. `resumeAutoSave` starts a fresh debounce only after the safe path/choice branch; unreadable-but-existing files retry while paused. |
+| Unchanged checks retain the autosave deadline. | `pauseAutoSave` suspends the timer. The callback and queued writer both check owner, revision, plan and pause. After an identical disk read, `resumeAutoSave` keeps the deadline and retry count. Edits supersede that plan. Unreadable existing files retry while paused and user decisions may restart the delay. |
 | Creation and rename cannot overwrite an existing target. | `file_ops::create_file` uses `OpenOptions::create_new(true)`; `create_folder` uses non-recursive `create_dir`; `rename_without_overwrite` uses `renamore::rename_exclusive`. |
-| A direct rename of an open file, and a trash of any open subtree, cannot leave autosave bound to the deleted path. | For a file entry, `App.handleFileAction` updates the live active state and matching tab after rename. On trash it detaches the active buffer and removes `filePath` from every open tab inside the trashed path before refreshing the tree, so autosave/Save All cannot recreate the deleted file. Directory-rename descendants are a separate known gap. |
+| Sidebar moves update the open subtree. | `App.handleFileAction` reserves both paths and coordinates pending saves, loads and prompts. `FileWatchState::rename` releases a nested Windows directory watch before moving. On success `applyRename` maps descendants at component boundaries and `updateActiveFilePath` rebinds the active buffer. Trash detaches the subtree. |
 
-**Regression evidence:** the current v0.4.9 CI Rust job passes, and the release
-matrix builds the Windows and macOS bundles. `src/native-file-hardening-wiring.test.ts`,
-`src/lib/file-write-queue.test.ts`, `src/lib/background-tab-save.test.ts`,
-`src/hooks/use-file-state.test.ts`, `src/lib/save-outcome.test.ts`, and
-`src/buffer-transition-wiring.test.ts` pin the scope, atomic-write, queue, outcome,
-and ownership contracts. The isolated `file_ops.rs` harness remains Linux-only;
-the Unix-only symlink cases explain why its historical count differed from the
-Windows crate test.
+**Windows replacement metadata.** `windows_metadata.rs` checks discretionary
+access on volumes reporting persistent ACLs, copies named data streams and
+retains Hidden, System and Not Content Indexed. Encrypted targets and failed
+stream copies stop the save. On WSL UNC replacements, `wsl_metadata.rs` uses
+the distribution's existing Python 3 interpreter via System32 wsl.exe to
+create a private sibling and apply ordinary owner-writable Linux modes. The
+helper checks the file IDs, owner and group and refuses POSIX ACLs and special
+bits. It never chmods the document. New files use the destination defaults.
 
-**Blind spots:** Windows reparse points (junctions) are still exercised only by
-inspection — `reject_symlink_components` refuses them, which makes a junctioned
-or symlinked document unopenable; that remains open. Filesystem-specific
-`renamore`'s collision/no-clobber behavior is not deliberately exercised in a
-Windows release-environment collision scenario; successful package builds are
-not that adversarial test. Renaming a directory currently updates only a tab
-whose path exactly equals the renamed entry; open descendant file tabs retain
-their old paths, so a later autosave can target a stale location. This document
-does not claim directory-rename path propagation is safe.
+**Evidence and limits.** `src/App.integrity.test.tsx`, the file operation and
+watcher unit tests and `tests/windows/run.ps1` exercise ownership, conflicts,
+nested moves, metadata and the autosave deadline. The Windows host uses a
+private profile and scripted picker. Its optional `-WslTempDirectory` run
+also checks the Linux mode and opens a child via both WSL server names.
+`path-identity.ts` compares `\\wsl$` and `\\wsl.localhost` as aliases,
+keeping case significant below the distro. These checks do not establish preservation of
+all extended attributes, timestamps, compression, auditing or concurrent
+metadata changes. External folder moves are outside the sidebar protocol.
+Symlink and reparse-point components remain unsupported.
 
 ## 3. Directory, asset, and observer seams [RE-DERIVED]
 
@@ -160,6 +161,17 @@ tested; a very large real WebView document remains a performance acceptance
 surface, not a proof supplied by the worker tests.
 
 ## 6. Chrome and responsive-layout invariants [RE-DERIVED]
+
+**Keyboard reference.** Help → Keyboard Shortcuts and the command palette
+open the same searchable table in `ModalHost`. The filter, current row and
+Close button participate in the dialog's focus loop. Arrow keys, Home and End
+move between rows. Escape returns focus to the launcher or previous editor.
+
+`src/lib/keyboard-shortcuts.ts` supplies the platform labels, app dispatch
+and menu hints. The app switch is exhaustive. Editor keymaps remain owned
+by TipTap and `sourceShortcut`. The formatting tests exercise both with
+the listed chords. For new shortcuts, check for a second action in the
+focused editor before the event reaches the window.
 
 These presentation rules are load-bearing because they determine whether active
 content and controls remain reachable as tabs, tables, sidebar state, and window

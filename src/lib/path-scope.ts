@@ -1,5 +1,7 @@
 import { normalizePathKey } from "./path-identity";
 
+const windowsKey = /^(?:[a-z]:|\\\\)/i;
+
 /**
  * True when `path` is `root` itself or lives underneath it.
  *
@@ -13,8 +15,25 @@ export function isPathInside(
 ): boolean {
   if (!path || !root) return false;
   const target = normalizePathKey(path);
-  const base = normalizePathKey(root).replace(/[\\/]+$/, "");
+  const base = normalizePathKey(root);
   if (!target || !base) return false;
   if (target === base) return true;
-  return target.startsWith(base) && /[\\/]/.test(target.charAt(base.length));
+  if (base === "/") return target.startsWith("/");
+  const separator = windowsKey.test(base) ? "\\" : "/";
+  return target.startsWith(base + separator);
+}
+
+/** Only the comparison key is case-folded. Take suffix components from
+ * the original path, even when only one spelling has a verbatim prefix. */
+export function pathAfterRename(
+  path: string | null, from: string, to: string,
+): string | null {
+  if (!path || !isPathInside(path, from)) return null;
+  const key = normalizePathKey(path);
+  const windows = windowsKey.test(key);
+  const depth = key.slice(normalizePathKey(from).length).split(windows ? "\\" : "/").filter(Boolean).length;
+  if (!depth) return to;
+  const parts = path.split(windows ? /[\\/]+/ : /\/+/).filter(Boolean).slice(-depth);
+  const sep = windows && to.includes("\\") ? "\\" : "/";
+  return [to, ...parts].join(sep);
 }
