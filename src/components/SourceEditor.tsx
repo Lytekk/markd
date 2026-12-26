@@ -19,6 +19,7 @@ interface SourceEditorProps {
 }
 
 const GUTTER_MEASURE_DELAY_MS = 80;
+const SEGMENTS_PER_GROUP = 128;
 
 // The backdrop is a text twin painted behind the transparent textarea: same
 // metrics, syntax-colored glyphs and optional search marks. A plain
@@ -27,7 +28,7 @@ const GUTTER_MEASURE_DELAY_MS = 80;
 function renderHighlightSegments(text: string, syntax: SyntaxSpan[], ranges: TextRange[], current: number): ReactNode[] {
   const boundaries = [...new Set([0, text.length, ...syntax.flatMap(s => [s.start, s.end]), ...ranges.flatMap(r => [r.start, r.end])])].sort((a, b) => a - b);
   let token = 0, match = 0;
-  return boundaries.slice(0, -1).map((start, i) => {
+  const segments = boundaries.slice(0, -1).map((start, i) => {
     const end = boundaries[i + 1]!;
     while (token < syntax.length && syntax[token]!.end <= start) token++;
     while (match < ranges.length && ranges[match]!.end <= start) match++;
@@ -37,6 +38,15 @@ function renderHighlightSegments(text: string, syntax: SyntaxSpan[], ranges: Tex
       {found ? <mark className={match === current ? "markd-search-current" : undefined}>{content}</mark> : content}
     </span>;
   });
+  // Recoloring replaces one plain segment with thousands of siblings
+  // before the trailing newline. React searches ahead on each placement.
+  // Real inline parents bound that search without changing text offsets.
+  if (segments.length <= SEGMENTS_PER_GROUP) return segments;
+  const groups: ReactNode[] = [];
+  for (let i = 0; i < segments.length; i += SEGMENTS_PER_GROUP) {
+    groups.push(<span key={i}>{segments.slice(i, i + SEGMENTS_PER_GROUP)}</span>);
+  }
+  return groups;
 }
 
 export function SourceEditor({
