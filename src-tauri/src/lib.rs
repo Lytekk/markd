@@ -308,12 +308,19 @@ fn create_folder(app: tauri::AppHandle, path: String) -> Result<(), String> {
 /// primitive and fails rather than falling back to check-then-rename.
 #[tauri::command]
 fn rename_path(app: tauri::AppHandle, from: String, to: String) -> Result<(), String> {
-    let from = Path::new(&from);
-    let to = Path::new(&to);
-    ensure_allowed_path(&app, from)?;
-    ensure_allowed_path(&app, to)?;
-    file_ops::rename_without_overwrite(from, to)
-        .map_err(|e| io_error("rename this file or folder", &e))
+    let from = ensure_allowed_path(&app, Path::new(&from))?;
+    let to = ensure_allowed_path(&app, Path::new(&to))?;
+    #[cfg(windows)]
+    let result = app.state::<FileWatchState>().rename(&from, &to);
+    #[cfg(windows)]
+    if result.is_err() {
+        // A failed move keeps the old renderer path. Check for changes
+        // missed while its directory watch was temporarily suspended.
+        let _ = app.emit("file-changed-on-disk", ());
+    }
+    #[cfg(not(windows))]
+    let result = file_ops::rename_without_overwrite(&from, &to);
+    result.map_err(|e| io_error("rename this file or folder", &e))
 }
 
 /// Move a path to the OS recycle bin/trash (recoverable), not a permanent
@@ -383,7 +390,35 @@ fn nearest_existing_ancestor_is_allowed(app: &tauri::AppHandle, path: &Path) -> 
 /// Uses the `notify` crate (ReadDirectoryChangesW on Windows). The watched path
 /// is still checked against the dialog-managed scope before native access begins.
 #[derive(Default)]
-struct FileWatchState(Mutex<Option<RecommendedWatcher>>);
+struct FileWatchState(Mutex<Option<(RecommendedWatcher, PathBuf)>>);
+
+#[cfg(windows)]
+impl FileWatchState {
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("watch interrupted"))?;
+        let Some((watcher, parent)) = state.as_mut().filter(|(_, p)| p.starts_with(from)) else {
+            return file_ops::rename_without_overwrite(from, to);
+        };
+        // Windows denies moving a directory containing a watched subdirectory.
+        // notify 6 queues Unwatch asynchronously. Configure waits for the same
+        // worker to acknowledge all preceding work, including CloseHandle.
+        watcher.unwatch(parent).map_err(std::io::Error::other)?;
+        let result = watcher
+            .configure(Config::default())
+            .map_err(std::io::Error::other)
+            .and_then(|_| file_ops::rename_without_overwrite(from, to));
+        if result.is_ok() {
+            // The renderer will arm and check the new active path.
+            *state = None;
+        } else {
+            let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
+        }
+        result
+    }
+}
 
 #[tauri::command]
 fn watch_file(
@@ -391,8 +426,7 @@ fn watch_file(
     state: State<'_, FileWatchState>,
     path: String,
 ) -> Result<(), String> {
-    let watch_path = std::path::PathBuf::from(&path);
-    ensure_allowed_path(&app, &watch_path)?;
+    let watch_path = ensure_allowed_path(&app, Path::new(&path))?;
     let target_name = watch_path.file_name().map(|n| n.to_os_string());
     let parent = watch_path
         .parent()
@@ -428,7 +462,7 @@ fn watch_file(
         .map_err(|e| e.to_string())?;
 
     // Replacing the stored watcher drops (and stops) any previous one.
-    *state.0.lock().map_err(|e| e.to_string())? = Some(watcher);
+    *state.0.lock().map_err(|e| e.to_string())? = Some((watcher, parent));
     Ok(())
 }
 
@@ -568,6 +602,36 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_releases_a_nested_directory_watch_and_restores_it_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("from");
+        let to = tmp.path().join("to");
+        let child = from.join("sub");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&to).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut watcher = RecommendedWatcher::new(
+            move |event: notify::Result<notify::Event>| {
+                let _ = tx.send(event);
+            },
+            Config::default(),
+        )
+        .unwrap();
+        watcher.watch(&child, RecursiveMode::NonRecursive).unwrap();
+        let state = FileWatchState(Mutex::new(Some((watcher, child.clone()))));
+        assert!(state.rename(&from, &to).is_err());
+        std::fs::write(child.join("test.md"), "before").unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let moved = tmp.path().join("moved");
+        state.rename(&from, &moved).unwrap();
+        assert!(state.0.lock().unwrap().is_none());
+        assert_eq!(std::fs::read(moved.join("sub/test.md")).unwrap(), b"before");
+    }
     use file_ops::ExpectedDisk;
     use serde_json::json;
 
