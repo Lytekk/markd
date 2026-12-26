@@ -75,7 +75,7 @@ body {
 }
 
 .markd-sidebar-header {
-  padding: 12px 16px;
+  padding: 4px 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -356,6 +356,7 @@ body {
 .markd-topbar {
   display: flex;
   align-items: center;
+  container-type: inline-size;
   border-bottom: 1px solid var(--border-color);
   background: var(--bg-color);
   flex-shrink: 0;
@@ -450,11 +451,18 @@ body {
   text-overflow: ellipsis;
 }
 
-.markd-menubar-shortcut {
-  color: var(--text-color);
-  opacity: 0.5;
-  font-size: 12px;
-  font-family: var(--monospace);
+/* Keyboard shortcuts in menus and pickers, including snippet triggers. */
+.markd-menubar-shortcut,
+.markd-context-shortcut,
+.markd-command-hint {
+  color: var(--primary-color);
+  font: 600 13px/1.2 var(--font-family);
+  white-space: nowrap;
+}
+
+/* Keep the action legible beside longer chords such as Ctrl+Shift+Tab. */
+.markd-menubar-item:has(.markd-menubar-shortcut) {
+  min-width: max-content;
 }
 
 .markd-menubar-chevron {
@@ -477,36 +485,54 @@ body {
 
 .markd-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  padding: 4px 16px;
+  padding: 1px 12px;
   gap: 2px;
   flex: 1;
 }
 
+/* Reserve space for a second line so holding a modifier moves neither
+   the hit targets nor the editor. The widest keycap is Alt+C. */
+.markd-toolbar button,
+.markd-sidebar-tab {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 40px;
+  padding: 0;
+}
+
 .markd-toolbar button {
+  width: 43px;
   background: none;
   border: none;
   color: var(--control-text-color);
   cursor: pointer;
-  padding: 6px 8px;
   border-radius: 4px;
   font-size: 14px;
   font-family: var(--monospace);
   line-height: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  position: relative;
 }
 
-.markd-toolbar button .markd-hotkey-hint {
-  position: absolute;
-  bottom: -2px;
-  left: 50%;
-  transform: translateX(-50%);
-  font-size: 9px;
+.markd-app[data-mod="ctrl"] .markd-toolbar button,
+.markd-app[data-mod="alt"] .markd-sidebar-tab {
+  color: var(--text-color);
+}
+
+.markd-hotkey-hint {
+  min-width: 22px;
   padding: 0 3px;
+  border-radius: 4px;
+  background: var(--text-color);
+  color: var(--bg-color);
+  font: 600 14px/20px var(--font-family);
+  letter-spacing: normal;
+  text-transform: none;
   white-space: nowrap;
+  pointer-events: none;
 }
 
 /* Source mode: formatting targets the hidden PM doc — visibly inert. */
@@ -531,6 +557,20 @@ body {
   height: 20px;
   background: var(--border-color);
   margin: 0 4px;
+}
+
+/* Below one full row, break after the headings. Use the available
+   toolbar width since opening the sidebar takes space from the editor. */
+@container (width < 640px) {
+  .markd-toolbar {
+    max-width: 360px;
+    margin-inline: auto;
+    justify-content: center;
+  }
+
+  .markd-toolbar .separator {
+    display: none;
+  }
 }
 
 .markd-editor-scroll {
@@ -926,11 +966,11 @@ body {
 }
 
 .markd-sidebar-tab {
+  width: 74px;
   background: none;
   border: none;
   color: var(--control-text-color);
   cursor: pointer;
-  padding: 4px 10px;
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
@@ -947,17 +987,6 @@ body {
 .markd-sidebar-tab.active {
   color: var(--text-color);
   background: var(--item-hover-bg-color);
-}
-
-.markd-hotkey-hint {
-  margin-left: 6px;
-  font-size: 10px;
-  opacity: 0.6;
-  background: var(--bg-color);
-  border: 1px solid var(--border-color);
-  border-radius: 3px;
-  padding: 1px 4px;
-  font-family: monospace;
 }
 
 .markd-sidebar-filepath {
@@ -1375,18 +1404,16 @@ body {
 
 .markd-command-item.selected {
   background: var(--primary-color, #4a90d9);
-  color: #fff;
-}
-
-.markd-command-hint {
-  font-size: 11px;
-  opacity: 0.6;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  color: var(--bg-color);
 }
 
 .markd-command-item.selected .markd-command-hint {
-  opacity: 0.85;
+  color: inherit;
+}
+
+.markd-snippet-line .markd-command-hint {
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
 }
 
 .markd-command-empty {
@@ -1401,14 +1428,11 @@ body {
 .markd-command-item.markd-command-action {
   margin-top: 6px;
   border-top: 1px solid var(--border-color, rgba(0, 0, 0, 0.12));
-  color: var(--primary-color, #4a90d9);
   font-weight: 500;
 }
 .markd-command-item.markd-command-action:not(.selected) {
+  color: var(--primary-color, #4a90d9);
   background: var(--hover-bg, rgba(127, 127, 127, 0.06));
-}
-.markd-command-item.markd-command-action.selected {
-  color: #fff;
 }
 
 /* Tab quick-switch rows (Ctrl+Shift+E) — reuse .markd-command-item layout, add a
@@ -1435,15 +1459,17 @@ body {
   background: var(--primary-color, #4a90d9);
 }
 .markd-command-item.selected .markd-tab-switcher-dot.dirty {
-  background: #fff;
+  background: currentColor;
 }
 .markd-tab-switcher-dir {
-  font-size: 11px;
-  opacity: 0.55;
+  font-size: 12px;
+  opacity: 0.75;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .markd-command-item.selected .markd-tab-switcher-dir {
-  opacity: 0.85;
+  opacity: 1;
 }
 
 /* Snippet picker rows (Ctrl+Space) — two lines: label + trigger hint on top,
@@ -1460,17 +1486,18 @@ body {
   justify-content: space-between;
   align-items: baseline;
   gap: 16px;
+  overflow-wrap: anywhere;
 }
 .markd-snippet-preview {
-  font-size: 11px;
-  opacity: 0.5;
+  font-size: 12px;
+  opacity: 0.75;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   font-family: var(--mono-font, ui-monospace, monospace);
 }
 .markd-command-item.selected .markd-snippet-preview {
-  opacity: 0.8;
+  opacity: 1;
 }
 
 /* Snippet manager modal — reuses .markd-modal-backdrop + .markd-modal-btn. */
@@ -1980,8 +2007,6 @@ body {
 }
 
 .markd-context-shortcut {
-  font-size: 11px;
-  color: var(--control-text-color);
   margin-left: 24px;
 }
 

@@ -193,6 +193,35 @@ describe("base.css layout", () => {
     expect(selected).toMatch(/background:/);
   });
 
+  test("shortcut hints stay readable against both themes and menu hover colors", () => {
+    const badge = ruleBody(".markd-hotkey-hint");
+    expect(badge).toContain("background: var(--text-color)");
+    expect(badge).toContain("color: var(--bg-color)");
+    for (const selector of [
+      ".markd-menubar-shortcut",
+      ".markd-context-shortcut",
+      ".markd-command-hint",
+    ]) {
+      const shortcut = ruleBody(selector);
+      expect(shortcut, selector).toContain("color: var(--primary-color)");
+      expect(shortcut, selector).not.toMatch(/opacity:\s*0?\./);
+    }
+    // Tab and snippet pickers nest labels and triggers inside custom rows.
+    // The selection background must work for them as well as direct children.
+    expect(ruleBody(".markd-command-item.selected {")).toContain("color: var(--bg-color)");
+    expect(ruleBody(".markd-command-item.selected .markd-command-hint")).toContain("color: inherit");
+    expect(css).not.toMatch(/\.markd-snippet-line \.markd-command-hint\s*\{[^}]*opacity:/);
+    expect(ruleBody(".markd-command-item.selected .markd-tab-switcher-dot.dirty")).toContain("background: currentColor");
+    const nightCss = readFileSync(resolve(process.cwd(), "src/styles/themes/night.css"), "utf8");
+    for (const theme of [dayCss, nightCss]) {
+      const background = themeHex(theme, "bg-color");
+      const accent = themeHex(theme, "primary-color");
+      expect(contrastRatio(themeHex(theme, "text-color"), background)).toBeGreaterThanOrEqual(7);
+      expect(contrastRatio(accent, background)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(accent, themeHex(theme, "item-hover-bg-color"))).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
   test("the slash menu is a caret-anchored popup with a highlighted selection", () => {
     const menu = ruleBody(".markd-slash-menu");
     expect(menu, "missing `.markd-slash-menu` rule").not.toBeNull();

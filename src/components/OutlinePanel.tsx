@@ -1,6 +1,6 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import type { Editor } from "@tiptap/react";
-import { extractHeadings, type HeadingEntry } from "@/lib/section-commands";
+import { extractHeadings, siblingMove, type HeadingEntry, type RichHeading } from "@/lib/section-commands";
 import { computeHiddenSet, hasChildren } from "@/lib/outline-tree";
 import { clampActiveHeading } from "@/lib/outline-active";
 import { textOffsetTops } from "@/lib/textarea-metrics";
@@ -16,15 +16,35 @@ interface OutlinePanelProps {
 }
 
 const COLLAPSED_KEY = "markd-outline-collapsed";
+const DRAG_TYPE = "application/x-markd-outline";
+
+// A section move (including undo/redo) permutes immutable heading nodes.
+// Keep the persisted position IDs, but transfer folds with the nodes.
+function reorderFolds(ids: Set<string>, before: RichHeading[], after: RichHeading[]) {
+  if (!ids.size || before.length !== after.length) return ids;
+  if (before.every((h, i) => h.node === after[i]!.node)) return ids;
+  const oldIds = new Map(before.map(h => [h.node, h.id]));
+  if (oldIds.size !== before.length || !after.every(h => oldIds.has(h.node))) return ids;
+  const next = new Set(ids);
+  for (const h of before) next.delete(h.id);
+  for (const h of after) {
+    if (ids.has(oldIds.get(h.node)!)) next.add(h.id);
+    else next.delete(h.id);
+  }
+  return next;
+}
 
 export function OutlinePanel({ editor, sourceHeadings, onSourceHeadingClick }: OutlinePanelProps) {
-  const [pmHeadings, setPmHeadings] = useState<HeadingEntry[]>([]);
+  const [pmHeadings, setPmHeadings] = useState<RichHeading[]>([]);
   const headings = sourceHeadings ?? pmHeadings;
   const [activeHeadingIndex, setActiveHeadingIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
-  const [draggingIndex, setDraggingIndex] = useState<number | null>(null);
+  const [drag, setDrag] = useState<{ index: number; headings: RichHeading[] } | null>(null);
+  const draggingIndex = drag && drag.headings === headings ? drag.index : null;
+  const outlineRef = useRef<HTMLDivElement>(null);
+  const pendingFocus = useRef<{ index: number; caret: boolean } | null>(null);
   const activeItemRef = useRef<HTMLDivElement>(null);
-  const headingsRef = useRef<HeadingEntry[]>([]);
+  const headingsRef = useRef<RichHeading[]>([]);
   // Holds the scroll-spy back briefly after an outline click so the programmatic
   // smooth-scroll's own scroll events can't overwrite the clicked heading before
   // it settles. Time-window idiom mirrors Editor.tsx's TYPING_PRIORITY_MS.
@@ -45,16 +65,22 @@ export function OutlinePanel({ editor, sourceHeadings, onSourceHeadingClick }: O
     }
   });
 
+  const savedFolds = useRef(collapsedIds);
+  useEffect(() => {
+    if (savedFolds.current === collapsedIds) return;
+    savedFolds.current = collapsedIds;
+    try {
+      localStorage.setItem(COLLAPSED_KEY, JSON.stringify(Array.from(collapsedIds)));
+    } catch {
+      // Quota exceeded — collapse state is non-critical, drop silently
+    }
+  }, [collapsedIds]);
+
   const toggleCollapsed = useCallback((id: string) => {
     setCollapsedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
-      try {
-        localStorage.setItem(COLLAPSED_KEY, JSON.stringify(Array.from(next)));
-      } catch {
-        // Quota exceeded — collapse state is non-critical, drop silently
-      }
       return next;
     });
   }, []);
@@ -68,7 +94,9 @@ export function OutlinePanel({ editor, sourceHeadings, onSourceHeadingClick }: O
     if (!editor) return;
 
     const update = () => {
+      const before = headingsRef.current;
       const h = extractHeadings(editor);
+      setCollapsedIds(ids => reorderFolds(ids, before, h));
       setPmHeadings(h);
       headingsRef.current = h;
     };
@@ -240,55 +268,62 @@ export function OutlinePanel({ editor, sourceHeadings, onSourceHeadingClick }: O
     [editor, sourceHeadings, onSourceHeadingClick],
   );
 
-  const handleDragStart = useCallback((e: React.DragEvent, index: number) => {
-    e.dataTransfer.effectAllowed = "move";
-    e.dataTransfer.setData("text/plain", index.toString());
-    setDraggingIndex(index);
-  }, []);
-
   const handleDragEnd = useCallback(() => {
-    setDraggingIndex(null);
+    setDrag(null);
     setDragOverIndex(null);
   }, []);
 
-  const handleDragEnter = useCallback((e: React.DragEvent, index: number) => {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "move";
-    setDragOverIndex(index);
-  }, []);
+  // A drag is local to one snapshot. Ignore external text drops, and cancel
+  // if the document, editor or editing surface changes underneath the drag.
+  useEffect(handleDragEnd, [editor, headings, handleDragEnd]);
 
-  const handleDragOver = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "move";
-  }, []);
-
-  const handleDrop = useCallback(
-    (e: React.DragEvent, toIndex: number) => {
+  const handleDragStart = (e: React.DragEvent, index: number) => {
+    if (sourceHeadings || !editor || headingsRef.current !== pmHeadings) {
       e.preventDefault();
-      const fromIndex = parseInt(e.dataTransfer.getData("text/plain"), 10);
-      if (!isNaN(fromIndex) && fromIndex !== toIndex) {
-        editor?.commands.moveSection(fromIndex, toIndex);
-      }
-      setDraggingIndex(null);
-      setDragOverIndex(null);
-    },
-    [editor],
-  );
+      return;
+    }
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData(DRAG_TYPE, String(index));
+    setDrag({ index, headings: pmHeadings });
+  };
 
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent, index: number) => {
-      if (sourceHeadings) return; // moveSection is PM-bound
-      if (!e.altKey) return;
-      if (e.key === "ArrowUp" && index > 0) {
-        e.preventDefault();
-        editor?.commands.moveSection(index, index - 1);
-      } else if (e.key === "ArrowDown" && index < headings.length - 1) {
-        e.preventDefault();
-        editor?.commands.moveSection(index, index + 1);
-      }
-    },
-    [editor, headings.length, sourceHeadings],
-  );
+  const handleDragOver = (e: React.DragEvent, index: number) => {
+    e.preventDefault();
+    const valid = !sourceHeadings && draggingIndex !== null && headingsRef.current === pmHeadings &&
+      (dragOverIndex === index || editor?.can().moveSection(draggingIndex, index));
+    e.dataTransfer.dropEffect = valid ? "move" : "none";
+    setDragOverIndex(valid ? index : null);
+  };
+
+  const handleDrop = (e: React.DragEvent, toIndex: number) => {
+    e.preventDefault();
+    if (!sourceHeadings && draggingIndex !== null && headingsRef.current === pmHeadings &&
+        e.dataTransfer.getData(DRAG_TYPE) === String(draggingIndex)) {
+      editor?.commands.moveSection(draggingIndex, toIndex);
+    }
+    handleDragEnd();
+  };
+
+  // Row keys are document positions and may now identify a different heading.
+  // Restore focus after React commits, before the next repeated key event.
+  useLayoutEffect(() => {
+    const pending = pendingFocus.current;
+    pendingFocus.current = null;
+    if (!pending || sourceHeadings) return;
+    const row = outlineRef.current?.querySelector<HTMLElement>(`[data-heading-index="${pending.index}"]`);
+    const target = pending.caret ? row?.querySelector("button") : row;
+    target?.focus();
+  }, [pmHeadings, sourceHeadings]);
+
+  const handleKeyDown = (e: React.KeyboardEvent, index: number) => {
+    if (sourceHeadings || !editor || !e.altKey || headingsRef.current !== pmHeadings) return;
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    e.preventDefault();
+    const move = siblingMove(pmHeadings, index, e.key === "ArrowUp" ? -1 : 1);
+    if (!move) return;
+    pendingFocus.current = { index: move.focusIndex, caret: e.target !== e.currentTarget };
+    if (!editor.commands.moveSection(index, move.toIndex)) pendingFocus.current = null;
+  };
 
   if (headings.length === 0) {
     return (
@@ -301,7 +336,7 @@ export function OutlinePanel({ editor, sourceHeadings, onSourceHeadingClick }: O
   const minLevel = Math.min(...headings.map((h) => h.level));
 
   return (
-    <div className="markd-outline">
+    <div className="markd-outline" ref={outlineRef}>
       {headings.map((heading, index) => {
         if (hiddenSet.has(index)) return null;
         const isParent = hasChildren(headings, index);
@@ -309,6 +344,7 @@ export function OutlinePanel({ editor, sourceHeadings, onSourceHeadingClick }: O
         return (
           <div
             key={heading.id}
+            data-heading-index={index}
             className={`markd-outline-item ${index === activeHeadingIndex ? "active" : ""} ${index === draggingIndex ? "dragging" : ""} ${index === dragOverIndex ? "drag-over" : ""}`}
             style={{ paddingLeft: 16 + (heading.level - minLevel) * 16 }}
             onClick={() => handleClick(index, heading.pos)}
@@ -317,8 +353,8 @@ export function OutlinePanel({ editor, sourceHeadings, onSourceHeadingClick }: O
             draggable={!sourceHeadings}
             onDragStart={(e) => handleDragStart(e, index)}
             onDragEnd={handleDragEnd}
-            onDragEnter={(e) => handleDragEnter(e, index)}
-            onDragOver={handleDragOver}
+            onDragEnter={(e) => handleDragOver(e, index)}
+            onDragOver={(e) => handleDragOver(e, index)}
             onDragLeave={() => setDragOverIndex(null)}
             onDrop={(e) => handleDrop(e, index)}
             tabIndex={0}

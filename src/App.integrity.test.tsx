@@ -21,6 +21,7 @@ let onDiskEvent: EventCallback<string> | undefined;
 let afterWrite: (() => Promise<void>) | undefined;
 let beforeWrite: (() => Promise<void>) | undefined;
 let beforePicker: (() => Promise<void>) | undefined;
+let updateIpc: ((action: string) => unknown) | undefined;
 let rename: ((from: string, to: string) => Promise<void>) | undefined;
 let folder: string | undefined;
 let opened: string;
@@ -42,6 +43,7 @@ beforeEach(() => {
   onOpenFile = undefined;
   onDiskEvent = undefined;
   beforeWrite = afterWrite = beforePicker = undefined;
+  updateIpc = undefined;
   rename = folder = undefined;
   const callbacks: EventCallback<string>[] = [];
   picker = null;
@@ -64,6 +66,7 @@ beforeEach(() => {
     unregisterCallback() {},
     convertFileSrc: (path: string) => "data:," + path,
     async invoke(cmd: string, args: ((typeof writes)[number] & { from: string; to: string }) | { event: string; handler: number }) {
+      if (cmd.startsWith("plugin:updater|")) return updateIpc?.(cmd.split("|")[1]!);
       if (args && "event" in args) {
         if (cmd === "plugin:event|listen" && args.event === "open-file-in-tab") {
           onOpenFile = callbacks[args.handler - 1];
@@ -197,6 +200,114 @@ async function click(label: string) {
   await act(async () => { fireEvent.click(button); });
 }
 
+describe("updater exit protection", () => {
+  async function chooseInstall(download?: Promise<number>, install?: () => void) {
+    const calls: string[] = [];
+    updateIpc = action => {
+      calls.push(action);
+      if (action === "check") return { rid: 20, version: "99.0.0" };
+      if (action === "download") return download ?? 21;
+      if (action === "install") return install?.();
+    };
+    fireEvent.click(screen.getByText("Help"));
+    fireEvent.click(screen.getByText("Check for Updates…"));
+    const installButton = await screen.findByText("Install Now");
+    await act(async () => { fireEvent.click(installButton); });
+    return calls;
+  }
+
+  it.each(["active", "background"])("does not exit over an unsaved %s draft", async owner => {
+    await start("disk");
+    type("local draft");
+    if (owner === "background") {
+      disk.set(B, "other");
+      await open(B);
+    }
+    expect(await chooseInstall()).toEqual(["check"]);
+    expect(screen.getByText("Update Postponed")).toBeInTheDocument();
+    await click("OK");
+    if (owner === "background") await key("Tab");
+    expect(source().value).toBe("local draft");
+    expect(disk.get(A)).toBe("disk");
+    expect(writes).toHaveLength(0);
+  });
+
+  it("rechecks the actual tab set after a download", async () => {
+    await start("disk");
+    const gate = pending();
+    const calls = await chooseInstall(gate.promise.then(() => 21));
+    expect(calls).toEqual(["check", "download"]);
+    await key("n");
+    type("new untitled draft");
+    await act(async () => gate.release());
+    expect(screen.getByText("Update Postponed")).toBeInTheDocument();
+    expect(calls).toEqual(["check", "download"]);
+    await click("OK");
+    expect(source().value).toBe("new untitled draft");
+    expect(writes).toHaveLength(0);
+  });
+
+  it("waits for an HTML export started during an update download", async () => {
+    await start("export this");
+    const download = pending();
+    const writing = pending();
+    picker = "C:\\fixtures\\export.html";
+    beforeWrite = () => writing.promise;
+    const calls = await chooseInstall(download.promise.then(() => 21));
+    fireEvent.click(screen.getByText("File"));
+    fireEvent.click(screen.getByText("Export as HTML…"));
+    await waitFor(() => expect(writes[0]?.path).toBe(picker));
+    try {
+      await act(async () => download.release());
+      expect(calls).toEqual(["check", "download"]);
+      expect(screen.getByText("Update Postponed")).toBeInTheDocument();
+      await click("OK");
+    } finally {
+      await act(async () => writing.release());
+    }
+    expect(disk.get(picker)).toContain("export this");
+    expect(await chooseInstall()).toEqual(["check", "download", "install"]);
+  });
+
+  it("blocks an in-flight write even after undo returns to the disk text", async () => {
+    await start("disk");
+    const gate = pending();
+    beforeWrite = () => gate.promise;
+    type("saving");
+    await key("s");
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await key("z");
+    expect(active()).not.toHaveClass("dirty");
+    try {
+      expect(await chooseInstall()).toEqual(["check"]);
+      expect(screen.getByText("Update Postponed")).toBeInTheDocument();
+      await click("OK");
+    } finally {
+      await act(async () => gate.release());
+    }
+  });
+
+  it("hands off a clean session and restores editing if installation fails", async () => {
+    await start("disk");
+    const root = document.querySelector<HTMLElement>(".markd-app")!;
+    const gate = pending();
+    const calls = await chooseInstall(undefined, async () => {
+      await gate.promise;
+      throw Error("installer unavailable");
+    });
+    expect(calls).toEqual(["check", "download", "install"]);
+    expect(root.inert).toBe(true);
+    await key("n");
+    expect(tabs()).toHaveLength(1);
+    await act(async () => gate.release());
+    expect(await screen.findByText("Update Error")).toBeInTheDocument();
+    await click("OK");
+    expect(root.inert).toBe(false);
+    type("still editing");
+    expect(active()).toHaveClass("dirty");
+  });
+});
+
 describe("application shortcuts with editor focus", () => {
   const richKey = async (key: string, keyCode: number, extra: KeyboardEventInit = {}) => {
     const view = editor().view;
@@ -205,6 +316,189 @@ describe("application shortcuts with editor focus", () => {
       fireEvent.keyDown(view.dom, { key, keyCode, ctrlKey: true, ...extra });
     });
   };
+
+  it.each(["Rich", "Source"])("returns focus and selection on Escape from every picker and search in %s", async mode => {
+    await start("another");
+    disk.set(B, "one cat two");
+    await open(B);
+    if (mode === "Rich") {
+      await key("/");
+      await waitFor(() => expect(editor().view.dom).toHaveFocus());
+      act(() => { editor().commands.setTextSelection({ from: 5, to: 8 }); });
+    } else {
+      source().focus();
+      source().setSelectionRange(4, 7);
+    }
+    const origin = mode === "Rich" ? editor().view.dom : source();
+    for (const [chord, shift, placeholder] of [
+      ["f", false, "Find..."],
+      ["h", false, "Replace..."],
+      ["p", true, "Type a command…"],
+      ["e", true, "Search tabs by name…"],
+      [" ", false, "Insert a snippet…"],
+    ] as const) {
+      fireEvent.keyDown(origin, { key: chord, ctrlKey: true, shiftKey: shift });
+      const input = await screen.findByPlaceholderText(placeholder);
+      if (chord === "h") input.focus();
+      await waitFor(() => expect(input).toHaveFocus());
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(input).not.toBeInTheDocument();
+      expect(origin).toHaveFocus();
+      if (mode === "Rich") expect(editor().state.selection).toMatchObject({ from: 5, to: 8 });
+      else expect([source().selectionStart, source().selectionEnd]).toEqual([4, 7]);
+    }
+    expect(active()).not.toHaveClass("dirty");
+    expect(writes).toHaveLength(0);
+  });
+
+  it("returns to a focused search field when a picker is dismissed over it", async () => {
+    await start("cat");
+    await key("h");
+    const replacement = screen.getByPlaceholderText("Replace...");
+    replacement.focus();
+    fireEvent.keyDown(replacement, { key: "p", ctrlKey: true, shiftKey: true });
+    const input = await screen.findByPlaceholderText("Type a command…");
+    await waitFor(() => expect(input).toHaveFocus());
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(replacement).toHaveFocus();
+    fireEvent.keyDown(replacement, { key: "Escape" });
+    expect(source()).toHaveFocus();
+  });
+
+  it("saves the Setext sibling move under its own tab and reopens with the same heading and body structure", async () => {
+    await start("# Root\nA\n---\nfoo\n## B\nbar");
+    disk.set(B, "# Other\n\nuntouched");
+    await open(B);
+    await key("Tab");
+    await waitFor(() => expect(active().title).toBe(A));
+    await key("/");
+    const rows = () => Array.from(document.querySelectorAll<HTMLElement>(".markd-outline-item"));
+    await waitFor(() => expect(rows()).toHaveLength(3));
+    await act(async () => {
+      rows()[2]!.focus();
+      fireEvent.keyDown(document.activeElement!, { altKey: true, key: "ArrowUp" });
+    });
+    expect(rows()[1]).toHaveFocus();
+    const target = editor().getJSON();
+    expect(editor().view.dom.querySelectorAll("h2")[1]?.textContent).toBe("A");
+    await key("s");
+    await waitFor(() => expect(active()).not.toHaveClass("dirty"));
+    expect(disk.get(A)).toContain("bar\n\nA\n---");
+    await key("w");
+    await open(A);
+    expect(editor().getJSON()).toEqual(target);
+    expect(disk.get(B)).toBe("# Other\n\nuntouched");
+    expect(writes.map(w => w.path)).toEqual([A]);
+  });
+
+  it("keeps the palette focused when it opens before the mode switch frame", async () => {
+    await start("alpha");
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) => frames.push(fn));
+    await key("/");
+    await key("p", true);
+    const palette = screen.getByPlaceholderText("Type a command…");
+    expect(palette).toHaveFocus();
+    await act(async () => { frames.splice(0).forEach(fn => fn(performance.now())); });
+    expect(palette).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(palette).not.toBeInTheDocument();
+    expect(editor().view.dom).toHaveFocus();
+    expect(active()).not.toHaveClass("dirty");
+  });
+
+  it("does not give a deferred Source undo focus over the snippet picker", async () => {
+    await start("alpha");
+    type("bravo");
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) => frames.push(fn));
+    await key("z");
+    await key(" ");
+    const picker = screen.getByPlaceholderText("Insert a snippet…");
+    await act(async () => { frames.splice(0).forEach(fn => fn(performance.now())); });
+    expect(picker).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(source()).toHaveFocus();
+    expect(source().value).toBe("alpha");
+  });
+
+  it("uses the new tab's selection after canceling a previous Source snippet", async () => {
+    await start("alpha");
+    source().setSelectionRange(0, 5);
+    await key(" ");
+    fireEvent.keyDown(screen.getByPlaceholderText("Insert a snippet…"), { key: "Escape" });
+    disk.set(B, "BRAVO tail");
+    await open(B);
+    source().focus();
+    source().setSelectionRange(10, 10);
+    await key("p", true);
+    const commands = screen.getByPlaceholderText("Type a command…");
+    fireEvent.change(commands, { target: { value: "insert snippet" } });
+    fireEvent.keyDown(commands, { key: "Enter" });
+    const picker = screen.getByPlaceholderText("Insert a snippet…");
+    fireEvent.change(picker, { target: { value: "h1" } });
+    fireEvent.keyDown(picker, { key: "Enter" });
+    await key("s");
+    await waitFor(() => expect(disk.get(B)).toBe("BRAVO tail# "));
+    expect(disk.get(A)).toBe("alpha");
+  });
+
+  it.each(["Rich", "Source"])("invalidates an open %s snippet on a native tab switch", async mode => {
+    await start("original");
+    if (mode === "Rich") await key("/");
+    await key(" ");
+    const picker = screen.getByPlaceholderText("Insert a snippet…");
+    disk.set(B, "new file");
+    await act(async () => { onOpenFile?.({ event: "open-file-in-tab", id: 2, payload: B }); });
+    await waitFor(() => expect(active().title).toBe(B));
+    expect(picker).not.toBeInTheDocument();
+    if (mode === "Rich") await key("/");
+    expect(source().value).toBe("new file");
+    expect(active()).not.toHaveClass("dirty");
+    expect(writes).toHaveLength(0);
+  });
+
+  it.each(["Rich", "Source"])("closes immediately after undo to disk in %s without a stale dirty prompt", async mode => {
+    await start("cat");
+    if (mode === "Rich") {
+      await key("/");
+      act(() => { editor().view.dispatch(editor().state.tr.insertText("x", 4)); });
+    } else type("catx");
+    expect(active()).toHaveClass("dirty");
+    const surface = mode === "Rich" ? editor().view.dom : source();
+    // Send both events before a React effect or the Rich revert debounce can run.
+    await act(async () => {
+      fireEvent.keyDown(surface, { key: "z", keyCode: 90, ctrlKey: true });
+      fireEvent.keyDown(surface, { key: "w", keyCode: 87, ctrlKey: true });
+    });
+    expect(screen.queryByText("Unsaved Changes")).toBeNull();
+    // A single, new Untitled buffer has no tab strip.
+    expect(tabs().some(tab => tab.title === A)).toBe(false);
+    expect(mode === "Rich" ? editor().getText() : source().value).toBe("");
+    expect(writes).toHaveLength(0);
+    await open(A);
+    if (mode === "Rich") await key("/");
+    expect(source().value).toBe("cat");
+  });
+
+  it("protects a still-dirty Rich history target even when only link spelling differs", async () => {
+    const original = '[cat](https://example.com "one")';
+    const changed = '[cat](https://example.com "two")';
+    await start(original);
+    type(changed);
+    await key("/");
+    act(() => { editor().view.dispatch(editor().state.tr.insertText("!", 4)); });
+    await act(async () => {
+      editor().commands.undo();
+      fireEvent.keyDown(window, { key: "w", ctrlKey: true });
+    });
+    expect(screen.getByText("Unsaved Changes")).toBeInTheDocument();
+    await click("Cancel");
+    await key("/");
+    expect(source().value).toBe(changed);
+    expect(disk.get(A)).toBe(original);
+    expect(writes).toHaveLength(0);
+  });
 
   it("cycles tabs from Source without replacing either selection with spaces", async () => {
     await start("first");

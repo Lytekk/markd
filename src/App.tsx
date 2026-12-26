@@ -5,7 +5,7 @@ import { sourceSelectionForSnapshot, renderedStateForSnapshot } from "@/lib/edit
 import { captureModeScroll, restoreModeScroll, modeScroller, sourceBlockOffsets, type ModeScrollAnchor } from "@/lib/mode-scroll";
 import { createEditHistory, recordSourceEdit, recordRenderedEdit, attachRenderedState, travelEditHistory, matchesSavedView, rememberSavedView, type EditHistory } from "@/lib/edit-history";
 import type { EditorState } from "@tiptap/pm/state";
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import type { Node as PMNode } from "@tiptap/pm/model";
 import { useEditor } from "@tiptap/react";
 import type { JSONContent } from "@tiptap/core";
@@ -38,6 +38,7 @@ import { revealInFileManager } from "@/lib/reveal";
 import { useZoom } from "@/hooks/use-zoom";
 import { TabBar, type TabAction } from "@/components/TabBar";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import type { Update } from "@tauri-apps/plugin-updater";
 import { createFile, createFolder, exportAsHtml, exportAsPdf, isPathAuthorizationError, isPathUnavailableError, isSaveAsPending, openFile, pathExists, readFileByPath, renamePath, saveFileAs, saveToFile, trashPath } from "@/lib/file-system";
 import { ensureMdExtension, joinPath, parentPath, targetDirForEntry, validateName } from "@/lib/file-tree-ops";
 import {
@@ -104,7 +105,7 @@ function isTauri(): boolean {
 }
 
 // How long after the last edit to test whether the doc returned to the saved
-// state. Long enough to coalesce undo bursts, short enough to feel instant.
+// state. Coalesce ordinary typing. History restores already know their target.
 const REVERT_CHECK_MS = 250;
 // Word/char counting is O(document); this coalesces it to the end of a typing
 // burst so the status bar still feels live without paying per keystroke.
@@ -134,20 +135,23 @@ function captureSourceSelection(history: EditHistory): void {
 }
 
 export function App() {
+  const appRoot = useRef<HTMLDivElement>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<"files" | "outline">("outline");
   const [heldModifier, setHeldModifier] = useState<"ctrl" | "alt" | null>(null);
   const [findReplaceOpen, setFindReplaceOpen] = useState(false);
   const [findReplaceShowReplace, setFindReplaceShowReplace] = useState(false);
-  const paletteOrigin = useRef<HTMLElement | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [tabSwitcherOpen, setTabSwitcherOpen] = useState(false);
-  const [snippetPickerOpen, setSnippetPickerOpen] = useState(false);
+  const [snippetTarget, setSnippetTarget] = useState<{
+    tabId: string;
+    history: EditHistory;
+    snapshot: EditHistory["current"];
+    range: TextRange | null;
+  } | null>(null);
   const [snippetManagerOpen, setSnippetManagerOpen] = useState(false);
   const [snippetManagerAdd, setSnippetManagerAdd] = useState(false);
   const { snippets, addSnippet, updateSnippet, deleteSnippet, resetSnippets } = useSnippets();
-  // Source-mode caret captured at Ctrl+Space (before the picker steals focus).
-  const sourceCaretRef = useRef<{ start: number; end: number } | null>(null);
   const [sourceMode, setSourceMode] = useState(false);
   const [sourceMarkdown, setSourceMarkdown] = useState("");
   // Markdown captured when entering source mode, to detect a no-op toggle.
@@ -257,12 +261,32 @@ export function App() {
   const statsTimerRef = useRef<number | null>(null);
   const statsWorkerClientRef = useRef<MarkdownStatsWorkerClient | null>(null);
 
+  // Close/reload guards consult BOTH synchronous owners, even before React
+  // commits the next dirty-state mirror. Settle them together on a revert.
+  const markReverted = useCallback(() => {
+    fileStateRef.current.markClean();
+    fileTabsRef.current.markTabClean();
+  }, []);
+
+  const richMatchesSaved = useCallback((doc: PMNode) => {
+    const fs = fileStateRef.current.getCurrentState();
+    // A detached file may be the only copy. Identical rendered nodes can
+    // also hide differences in Markdown spelling, titles or definitions.
+    return canRevertClean(fs.filePath, fs.savedContent) &&
+      docMatchesSaved(doc, savedDocRef.current, frontmatterRef.current, savedFrontmatterRef.current) &&
+      matchesSavedView(editHistoryRef.current, fs.savedContent);
+  }, []);
+
   const editor = useEditor({
     extensions: [
-      ...getExtensions({ getFileDir: () => fileDirRef.current, editingBridge: {
-        travel: (redo, props) => historyTravelRef.current(redo, props),
-        isSource: () => sourceModeRef.current,
-      } }),
+      ...getExtensions({
+        getFileDir: () => fileDirRef.current,
+        getSnapshot: () => sourceModeRef.current ? null : editHistoryRef.current.current,
+        editingBridge: {
+          travel: (redo, props) => historyTravelRef.current(redo, props),
+          isSource: () => sourceModeRef.current,
+        },
+      }),
       Markdown.configure({
         html: true,
         tightLists: true,
@@ -273,7 +297,16 @@ export function App() {
     ],
     content: "",
     onTransaction: ({ editor: ed, transaction }) => {
-      if (transaction.getMeta("sharedHistoryRestore")) attachRenderedState(editHistoryRef.current.current, ed.state);
+      if (transaction.getMeta("sharedHistoryRestore")) {
+        // Settle once, after the target has been applied. Unlike onUpdate
+        // this also runs when only source spelling or frontmatter changed.
+        if (revertCheckTimerRef.current) clearTimeout(revertCheckTimerRef.current);
+        attachRenderedState(editHistoryRef.current.current, ed.state);
+        fileTabsRef.current.markTabDirty();
+        if (richMatchesSaved(ed.state.doc)) markReverted();
+        else fileStateRef.current.markDirty();
+        return;
+      }
       if (!sourceModeRef.current && !transaction.docChanged && (transaction.selectionSet || transaction.storedMarksSet)) {
         editHistoryRef.current.group = undefined;
         attachRenderedState(editHistoryRef.current.current, ed.state);
@@ -281,9 +314,8 @@ export function App() {
       }
     },
     onUpdate: ({ editor: ed, transaction }) => {
-      if (sourceModeRef.current) return;
-      if (!transaction.getMeta("sharedHistoryRestore")) recordRenderedEdit(editHistoryRef.current, ed, frontmatterRef.current, transaction);
-      else attachRenderedState(editHistoryRef.current.current, ed.state);
+      if (sourceModeRef.current || transaction.getMeta("sharedHistoryRestore")) return;
+      recordRenderedEdit(editHistoryRef.current, ed, frontmatterRef.current, transaction);
       fileState.markDirty();
       fileTabsRef.current.markTabDirty();
       // Debounced revert check: if the doc returns to the saved baseline
@@ -291,22 +323,12 @@ export function App() {
       if (revertCheckTimerRef.current) clearTimeout(revertCheckTimerRef.current);
       const revision = fileState.getContentRevision();
       revertCheckTimerRef.current = setTimeout(() => {
-        // canRevertClean: a detached buffer (file trashed) keeps a stale
-        // baseline that may still match — matching must NOT clear the
-        // unsaved-changes guard there (the buffer can be the only copy).
         const fs = fileStateRef.current.getCurrentState();
         if (
           fs.isDirty && revision === fileStateRef.current.getContentRevision() &&
-          canRevertClean(fs.filePath, fs.savedContent) &&
-          docMatchesSaved(
-            ed.state.doc,
-            savedDocRef.current,
-            frontmatterRef.current,
-            savedFrontmatterRef.current,
-          ) &&
-          matchesSavedView(editHistoryRef.current, fs.savedContent)
+          richMatchesSaved(ed.state.doc)
         ) {
-          fileStateRef.current.markClean();
+          markReverted();
         }
       }, REVERT_CHECK_MS);
     },
@@ -850,14 +872,14 @@ export function App() {
     offsets: number[];
     anchor: ModeScrollAnchor;
   } | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const pending = pendingModeScrollRef.current;
     pendingModeScrollRef.current = null;
     if (!editor || !pending || pending.tabId !== fileTabs.activeTabId || pending.source !== sourceMode) return;
-    // Both editor components remount on a mode change. Restore after the new
-    // DOM mounts and source autofocus settles; cancel if another tab/mode wins.
+    // Give the new surface focus as it mounts. Only layout needs the next
+    // frame: a palette or a search field may own typing by then.
+    if (!sourceMode && !isModalOpen()) editor.view.focus();
     const frame = requestAnimationFrame(() => {
-      if (!sourceMode) editor.view.focus();
       restoreModeScroll(editor, sourceMode, pending.offsets, pending.anchor);
     });
     return () => cancelAnimationFrame(frame);
@@ -932,7 +954,7 @@ export function App() {
       const matches = matchesSavedView(editHistoryRef.current, fs.savedContent, saved) ||
         !sourceModeIsDirty(md, saved, sourceEntryMdRef.current, sourceEntryDirtyRef.current,
           textareaText(sourceEntrySavedRef.current));
-      if (matches && canRevertClean(fs.filePath, fs.savedContent)) fileState.markClean();
+      if (matches && canRevertClean(fs.filePath, fs.savedContent)) markReverted();
       // Word/char counting walks the whole buffer. Running it per keystroke cost
       // tens of milliseconds a character on a large document, to update a status
       // bar nobody reads mid-word. Coalesce to the end of the typing burst.
@@ -946,7 +968,7 @@ export function App() {
         dispatchMarkdownStats(latest);
       }, STATS_COALESCE_MS);
     },
-    [fileState.markDirty, fileState.markClean, dispatchMarkdownStats],
+    [fileState.markDirty, markReverted, dispatchMarkdownStats],
   );
 
   historyTravelRef.current = (redo, { editor: ed, tr, dispatch }) => {
@@ -959,10 +981,11 @@ export function App() {
       travelEditHistory(history, redo);
       tr.setMeta("preventDispatch", true);
       handleSourceMarkdownChange(target.text);
+      const ta = document.querySelector<HTMLTextAreaElement>(".markd-source-textarea");
+      ta?.focus({ preventScroll: true });
       requestAnimationFrame(() => {
         if (editHistoryRef.current !== history || history.current !== target || !sourceModeRef.current) return;
-        const ta = document.querySelector<HTMLTextAreaElement>(".markd-source-textarea");
-        if (ta) { ta.focus({ preventScroll: true }); revealRange(ta, target); }
+        if (ta?.isConnected) revealRange(ta, target);
       });
     } else {
       const restored = renderedStateForSnapshot(ed, target);
@@ -972,12 +995,6 @@ export function App() {
       tr.setSelection(restored.selection.getBookmark().resolve(tr.doc));
       tr.setStoredMarks(restored.storedMarks);
       tr.setMeta("sharedHistoryRestore", true).setMeta("addToHistory", false).scrollIntoView();
-      // Raw spelling/frontmatter can change while the parsed doc stays equal;
-      // TipTap omits onUpdate in that case, but this is still an unsaved edit.
-      fileState.markDirty();
-      fileTabsRef.current.markTabDirty();
-      const fs = fileStateRef.current.getCurrentState();
-      if (canRevertClean(fs.filePath, fs.savedContent) && matchesSavedView(history, fs.savedContent)) fileState.markClean();
     }
     return true;
   };
@@ -990,9 +1007,9 @@ export function App() {
     recordSourceEdit(history, result.text, result.start, result.end);
     handleSourceMarkdownChange(result.text);
     const snapshot = history.current;
+    ta.focus({ preventScroll: true });
     requestAnimationFrame(() => {
       if (history !== editHistoryRef.current || snapshot !== history.current || !ta.isConnected) return;
-      ta.focus({ preventScroll: true });
       revealRange(ta, result);
     });
   }, [handleSourceMarkdownChange]);
@@ -1002,37 +1019,51 @@ export function App() {
     else rendered();
   };
 
-  // Insert a snippet body at the caret. Rendered mode routes through the
-  // caret-safe snippet-insert helper; source mode splices the raw text into the
-  // textarea at the captured (or live, blur-retained) caret and restores it.
+  // Both launch paths capture their own selection. Canceling the picker
+  // drops the whole target, including its range. A native open or reload
+  // can replace the active buffer while the picker is still on screen.
+  const openSnippetPicker = useCallback(() => {
+    const history = editHistoryRef.current;
+    const ta = document.querySelector<HTMLTextAreaElement>(".markd-source-textarea");
+    if (sourceModeRef.current && !ta) return;
+    setSnippetTarget({
+      tabId: fileTabsRef.current.getActiveTabId(), history, snapshot: history.current,
+      range: ta ? { start: ta.selectionStart, end: ta.selectionEnd } : null,
+    });
+  }, []);
+
+  const snippetIsCurrent = useCallback(() => !!snippetTarget &&
+    snippetTarget.tabId === fileTabsRef.current.getActiveTabId() &&
+    snippetTarget.history === editHistoryRef.current &&
+    snippetTarget.snapshot === editHistoryRef.current.current &&
+    !!snippetTarget.range === sourceModeRef.current, [snippetTarget]);
+
+  useEffect(() => {
+    if (snippetTarget && !snippetIsCurrent()) setSnippetTarget(null);
+  }, [snippetTarget, snippetIsCurrent, fileTabs.activeTabId, fileState.openCount, sourceMode, sourceMarkdown]);
+
   const insertSnippet = useCallback(
     (body: string) => {
-      if (sourceMode) {
-        const live = document.querySelector(".markd-source-textarea") as HTMLTextAreaElement | null;
-        const sel =
-          sourceCaretRef.current ??
-          (live
-            ? { start: live.selectionStart, end: live.selectionEnd }
-            : { start: sourceMarkdown.length, end: sourceMarkdown.length });
+      if (!snippetTarget || !snippetIsCurrent()) return;
+      if (snippetTarget.range) {
+        const sel = snippetTarget.range;
+        const ta = document.querySelector<HTMLTextAreaElement>(".markd-source-textarea");
+        if (!ta) return;
         const { text: next, caret: caretPos } = spliceSnippetText(sourceMarkdown, sel.start, sel.end, body);
         const history = editHistoryRef.current;
         recordSourceEdit(history, next, caretPos);
         handleSourceMarkdownChange(next);
         const snapshot = history.current;
+        ta.focus({ preventScroll: true });
         requestAnimationFrame(() => {
           if (editHistoryRef.current !== history || history.current !== snapshot || !sourceModeRef.current) return;
-          const t = document.querySelector(".markd-source-textarea") as HTMLTextAreaElement | null;
-          if (t) {
-            t.focus();
-            revealRange(t, { start: caretPos, end: caretPos });
-          }
+          if (ta.isConnected) revealRange(ta, { start: caretPos, end: caretPos });
         });
       } else if (editor) {
         insertSnippetIntoEditor(editor, body);
       }
-      sourceCaretRef.current = null;
     },
-    [sourceMode, sourceMarkdown, editor, handleSourceMarkdownChange],
+    [snippetTarget, snippetIsCurrent, sourceMarkdown, editor, handleSourceMarkdownChange],
   );
 
   // Ref mirror so the search backend (created once per mode/tab) routes
@@ -1163,7 +1194,8 @@ export function App() {
       ? renderSourceHtml(editor, splitFrontmatter(sourceMarkdown).body) ?? editor.getHTML()
       : editor.getHTML();
     try {
-      await exportAsHtml(html, fileState.fileName, fileTabsRef.current.isPathOpen);
+      await fileStateRef.current.trackWrite(undefined,
+        exportAsHtml(html, fileState.fileName, fileTabsRef.current.isPathOpen));
     } catch {
       await messageModal("The HTML export could not be saved.", {
         title: "Export Failed",
@@ -1851,8 +1883,10 @@ export function App() {
       const text = snapshot.text.slice(0, start) + `[${label}](${url})` + snapshot.text.slice(end);
       recordSourceEdit(history, text, start + 1, start + 1 + label.length);
       handleSourceMarkdownChangeRef.current(text);
+      const linked = history.current;
+      ta.focus({ preventScroll: true });
       requestAnimationFrame(() => {
-        if (ta.isConnected && history === editHistoryRef.current) { ta.focus({ preventScroll: true }); revealRange(ta, history.current); }
+        if (ta.isConnected && history === editHistoryRef.current && history.current === linked) revealRange(ta, linked);
       });
       return;
     }
@@ -1915,6 +1949,7 @@ export function App() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isModalOpen()) return;
+      if (appRoot.current?.inert) return;
       const action = appShortcut(e);
       if (action !== null) {
         if (action === "findSelection") {
@@ -2090,16 +2125,10 @@ export function App() {
             resetZoom();
             break;
           case "snippet":
-            // Ctrl+Space: snippet picker. Guard IME composition (Ctrl+Space also
-            // toggles some input methods) so we don't fight it. Capture the source
-            // textarea caret now, before the picker steals focus.
+            // Ctrl+Space also toggles some input methods.
             if (e.isComposing) break;
             e.preventDefault();
-            {
-              const ta = document.querySelector(".markd-source-textarea") as HTMLTextAreaElement | null;
-              sourceCaretRef.current = ta ? { start: ta.selectionStart, end: ta.selectionEnd } : null;
-            }
-            setSnippetPickerOpen((o) => !o);
+            openSnippetPicker();
             break;
           case "link":
             e.preventDefault();
@@ -2112,7 +2141,6 @@ export function App() {
             break;
           case "palette":
             e.preventDefault();
-            paletteOrigin.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
             setCommandPaletteOpen((o) => !o);
             break;
           case "files":
@@ -2153,6 +2181,7 @@ export function App() {
     zoomOut,
     resetZoom,
     handleEditLink,
+    openSnippetPicker,
   ]);
 
   // Ctrl+MouseWheel zoom
@@ -2592,9 +2621,10 @@ export function App() {
       }
 
       let installWasChosen = false;
+      let update: Update | null = null;
       try {
         const { check } = await import("@tauri-apps/plugin-updater");
-        const update = await check();
+        update = await check();
         // Record only AFTER a successful check, so a thrown check() keeps
         // retrying rather than being debounced away with a stale marker.
         localStorage.setItem(
@@ -2647,7 +2677,32 @@ export function App() {
         // (re-prompted via manual check); stale skips are inert by exact-match.
         if (choice !== "install") return;
         installWasChosen = true;
-        await update.downloadAndInstall();
+        // The Windows updater exits the process without onCloseRequested.
+        // Check again after the download, when other tabs or edits may exist.
+        const unsafeToExit = (): boolean => {
+          const ft = fileTabsRef.current;
+          const fs = fileStateRef.current;
+          return !!pendingRename.current || !!activeSaveOwnerRef.current || fs.hasPendingWrites() ||
+            quitFlowInFlightRef.current ||
+            liveDirtyTabs(ft.getTabsSnapshot(), ft.getActiveTabId(), fs.getCurrentState().isDirty).length > 0;
+        };
+        const postpone = () => messageModal(
+          "Save or close unsaved tabs and let any file operations finish. Then choose Help → Check for Updates.",
+          { title: "Update Postponed", kind: "info" },
+        );
+        if (unsafeToExit()) return postpone();
+        await update.download();
+        if (unsafeToExit()) return postpone();
+        const root = appRoot.current;
+        if (!root) return;
+        // Keep the editor usable throughout the download. Block input only
+        // during the final native handoff, which may take time or fail.
+        root.inert = true;
+        try {
+          await update.install();
+        } finally {
+          root.inert = false;
+        }
       } catch (err) {
         console.error("Update check failed:", err);
         if (shouldShowUpdateError(isManualRequested(), installWasChosen)) {
@@ -2657,6 +2712,9 @@ export function App() {
             kind: "error",
           });
         }
+      } finally {
+        // A postponed download still owns a native resource.
+        await update?.close().catch(err => console.warn("Update cleanup failed:", err));
       }
     });
   }, []);
@@ -2862,6 +2920,11 @@ export function App() {
   const handleCloseFindReplace = useCallback(() => {
     setFindReplaceOpen(false);
     editor?.commands.clearDecorations();
+    if (sourceModeRef.current) {
+      document.querySelector<HTMLTextAreaElement>(".markd-source-textarea")?.focus({ preventScroll: true });
+    } else {
+      editor?.view.focus();
+    }
   }, [editor]);
 
   // Footer filename mirrors the active tab's label (incl. the parent-dir
@@ -2873,7 +2936,7 @@ export function App() {
   }, [fileTabs.tabs, fileTabs.activeTabId, fileState.fileName]);
 
   return (
-    <div className="markd-app" data-mod={heldModifier ?? undefined}>
+    <div ref={appRoot} className="markd-app" data-mod={heldModifier ?? undefined}>
       <Sidebar
         tree={fileState.dirTree}
         activeFilePath={fileState.filePath}
@@ -3017,15 +3080,15 @@ export function App() {
         onClose={() => setTabSwitcherOpen(false)}
       />
       <SnippetPicker
-        open={snippetPickerOpen}
+        open={!!snippetTarget}
         snippets={snippets}
         onInsert={insertSnippet}
         onManage={() => {
-          setSnippetPickerOpen(false);
+          setSnippetTarget(null);
           setSnippetManagerAdd(true); // picker → land on the add form
           setSnippetManagerOpen(true);
         }}
-        onClose={() => setSnippetPickerOpen(false)}
+        onClose={() => setSnippetTarget(null)}
       />
       <SnippetManager
         open={snippetManagerOpen}
@@ -3044,7 +3107,7 @@ export function App() {
           { id: "new", label: "New File", hint: shortcut("newFile"), keywords: "create blank", run: handleNewTab },
           { id: "new-tab", label: "New Tab", hint: shortcut("newTab"), run: handleNewTab },
           { id: "switch-tab", label: "Switch Tab…", hint: shortcut("switchTab"), keywords: "go to file quick open buffer change", run: () => setTabSwitcherOpen(true) },
-          { id: "insert-snippet", label: "Insert Snippet…", hint: shortcut("snippet"), keywords: "template shortcut macro abbreviation typed", run: () => setSnippetPickerOpen(true) },
+          { id: "insert-snippet", label: "Insert Snippet…", hint: shortcut("snippet"), keywords: "template shortcut macro abbreviation typed", run: openSnippetPicker },
           { id: "manage-snippets", label: "Manage Snippets…", keywords: "customize edit add delete snippet template shortcut", run: () => { setSnippetManagerAdd(false); setSnippetManagerOpen(true); } },
           { id: "open", label: "Open File…", hint: shortcut("open"), keywords: "load", run: handleOpenFile },
           { id: "open-folder", label: "Open Folder…", keywords: "directory workspace", run: fileState.handleOpenFolder },
@@ -3067,12 +3130,7 @@ export function App() {
           { id: "zoom-in", label: "Zoom In", hint: shortcut("zoomIn"), run: zoomIn },
           { id: "zoom-out", label: "Zoom Out", hint: shortcut("zoomOut"), run: zoomOut },
           { id: "zoom-reset", label: "Reset Zoom", hint: shortcut("zoomReset"), run: resetZoom },
-          { id: "shortcuts", label: "Keyboard Shortcuts", keywords: "help hotkeys keys bindings", run: () => {
-            // The palette input disappears in this commit. Let the dialog
-            // restore the original editor or control instead of that input.
-            paletteOrigin.current?.focus({ preventScroll: true });
-            keyboardShortcutsModal();
-          } },
+          { id: "shortcuts", label: "Keyboard Shortcuts", keywords: "help hotkeys keys bindings", run: () => { keyboardShortcutsModal(); } },
           ...(editor
             ? [
                 { id: "h1", label: "Heading 1", keywords: "title section", run: () => runEditingCommand("Heading 1", () => { editor.chain().focus().toggleHeading({ level: 1 }).run(); }) },

@@ -233,7 +233,8 @@ describe("user-facing dialog surface policy", () => {
     expect(updateBlock).toMatch(
       /policy:\s*offerIsManual\s*\?\s*"normal"\s*:\s*"replaceable"/,
     );
-    expect(updateBlock).toMatch(/installWasChosen = true;[\s\S]{0,100}downloadAndInstall\(\)/);
+    expect(updateBlock).toMatch(/installWasChosen = true;[\s\S]*await update\.download\(\)[\s\S]*unsafeToExit\(\)[\s\S]*await update\.install\(\)/);
+    expect(updateBlock).not.toContain("downloadAndInstall(");
     expect(updateBlock).toMatch(
       /shouldShowUpdateError\(isManualRequested\(\), installWasChosen\)/,
     );

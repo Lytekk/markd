@@ -86,6 +86,42 @@
     expect(await read(id), expected, "disk " + id);
   }
 
+  // Measure the actual WebView layout. In particular, increasing the old
+  // badge font alone makes adjacent Alt+number hints overlap.
+  async function checkHints(editor, key, selector, count) {
+    const folder = q('[title="Open Folder"]');
+    const folderX = folder.getBoundingClientRect().x;
+    const editorY = editor.getBoundingClientRect().y;
+    await press(editor, key, key === "Control" ? { ctrlKey: true } : { altKey: true });
+    const hints = Array.from(document.querySelectorAll(selector + " .markd-hotkey-hint"));
+    expect(hints.length, count, key + " hint count");
+    let previous;
+    for (const hint of hints) {
+      const style = getComputedStyle(hint);
+      const box = hint.getBoundingClientRect();
+      const button = hint.closest("button");
+      const bounds = button.getBoundingClientRect();
+      const row = hint.closest(".markd-topbar, .markd-sidebar-header").getBoundingClientRect();
+      expect(parseFloat(style.fontSize) >= 13 && style.opacity === "1", true, "readable " + hint.textContent);
+      expect(!previous || box.left > previous.right || box.top > previous.bottom,
+        true, "separate hint " + hint.textContent);
+      expect(box.width > 0 && box.height > 0 && box.left >= row.left && box.right <= row.right,
+        true, "visible hint " + hint.textContent);
+      expect(box.left >= bounds.left && box.right <= bounds.right &&
+        box.top >= bounds.top && box.bottom <= bounds.bottom, true, "hint fits its control");
+      expect(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)?.closest("button"),
+        button, "visible hint points to " + hint.textContent);
+      const icon = button.querySelector("svg");
+      if (icon) expect(icon.getBoundingClientRect().bottom <= box.top, true, "icon stays visible");
+      previous = box;
+    }
+    expect(folder.getBoundingClientRect().x, folderX, "folder action stays in place");
+    expect(editor.getBoundingClientRect().y, editorY, "editor stays in place");
+    expect(document.activeElement, editor, "hints keep editor focus");
+    editor.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true }));
+    await wait(() => !q(".markd-hotkey-hint"), "release " + key);
+  }
+
   async function run() {
     await wait(() => q("#write")?.editor && active(0), "launch", 20000);
     const wsl = /^\\\\wsl(\.localhost|\$)\\/i.test(q(".markd-tab.active").title);
@@ -243,6 +279,17 @@
     await mode(true);
     expect(source().value, "draft B", "Save As did not strike text");
 
+    await checkHints(source(), "Control", ".markd-toolbar", 12);
+    await checkHints(source(), "Alt", ".markd-sidebar-tabs", 2);
+    // Minimum 640px window with the 260px sidebar open.
+    const topbar = q(".markd-topbar");
+    topbar.style.width = "380px";
+    try {
+      await checkHints(source(), "Control", ".markd-toolbar", 12);
+    } finally {
+      topbar.style.removeProperty("width");
+    }
+
     // The bridge can't generate a trusted keypress. Use the DOM button's
     // activation behavior and dispatch navigation keys at the focused node.
     const help = Array.from(document.querySelectorAll(".markd-menubar-label"))
@@ -276,6 +323,8 @@
     await press(q('[placeholder="Find..."]'), "Escape");
     expect(!!q(".markd-find-replace"), false, "Escape in Find field");
     await mode(false);
+    await checkHints(q("#write"), "Control", ".markd-toolbar", 12);
+    await checkHints(q("#write"), "Alt", ".markd-sidebar-tabs", 2);
     q("#write").editor.commands.selectAll();
     await press(q("#write"), "i", { ...mod, keyCode: 73 });
     expect(q("#write em")?.textContent, "draft B", "Rich italic");
@@ -490,6 +539,93 @@
       expect(dirty(), true, "unsupported mode retained draft");
       expect(source().value, "unsaved", "special mode draft");
       await button("OK");
+    }
+    // Run both directions without manually refocusing a row after a move.
+    // The middle child and reference syntax must survive the real disk path.
+    const a = '# A\n\n[cat](https://example.com "hover")\n\n## child\n\n* [X] keep';
+    const b = '# B\n\n[cat][id]';
+    const c = '# C\n\nbody C';
+    const sections = (order) => order.join("\n\n") + '\n\n[id]: /doc "ref title"';
+    await mode(false);
+    await open(60, sections([a, b, c]));
+    await press(q("#write"), "2", { altKey: true });
+    const rows = () => Array.from(document.querySelectorAll(".markd-outline-item"));
+    await wait(() => rows().length === 4, "all Outline rows");
+    rows()[0].focus();
+    for (const [key, index] of [["ArrowDown", 1], ["ArrowDown", 2], ["ArrowUp", 1]]) {
+      document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
+        key, altKey: true, bubbles: true, cancelable: true,
+      }));
+      await pause(80);
+      expect(rows().indexOf(document.activeElement), index, "focus followed A");
+      expect(document.activeElement.querySelector(".markd-outline-text")?.textContent, "A", "moved heading");
+    }
+    const moved = sections([b, a, c]);
+    await shortcut("s");
+    await saved(60, moved);
+    await shortcut("w");
+    await open(60);
+    await mode(true);
+    expect(source().value, moved, "reopened subtree, link and definition");
+
+    // An unchecked splice makes "bar" part of the following Setext heading.
+    await open(63, "# Root\r\nA\r\n---\r\nfoo\r\n## B\r\nbar");
+    await mode(false);
+    await wait(() => rows().length === 3, "Setext Outline");
+    await press(rows()[2], "ArrowUp", { altKey: true });
+    expect(document.activeElement === rows()[1], true, "focus moved with B");
+    const reordered = JSON.stringify(q("#write").editor.getJSON());
+    await shortcut("s");
+    await saved(63, "# Root\r\n## B\r\nbar\r\n\r\nA\r\n---\r\nfoo");
+    await shortcut("w");
+    await open(63);
+    expect(JSON.stringify(q("#write").editor.getJSON()), reordered, "Setext and paragraph after reopen");
+
+    await mode(true);
+    await open(64, "alpha");
+    source().setSelectionRange(0, 5);
+    await shortcut(" ");
+    await press(q(".markd-command-input"), "Escape");
+    await open(65, "BRAVO tail");
+    source().setSelectionRange(10, 10);
+    await shortcut("p", true);
+    await input(q(".markd-command-input"), "insert snippet");
+    await press(q(".markd-command-input"), "Enter");
+    await input(q(".markd-command-input"), "h1");
+    await press(q(".markd-command-input"), "Enter");
+    await shortcut("s");
+    await saved(65, "BRAVO tail# ");
+    expect(await read(64), "alpha", "canceled snippet did not edit original file");
+    await shortcut("w");
+    await open(65);
+    expect(source().value, "BRAVO tail# ", "snippet used the new tab's caret");
+
+    for (const inSource of [false, true]) {
+      const id = inSource ? 62 : 61;
+      await open(id, "cat");
+      await mode(inSource);
+      const surface = source() ?? q("#write");
+      for (const [key, shiftKey, selector] of [
+        ["f", false, '[placeholder="Find..."]'], ["h", false, '[placeholder="Replace..."]'],
+        ["p", true, ".markd-command-input"], ["e", true, ".markd-command-input"],
+        [" ", false, ".markd-command-input"],
+      ]) {
+        await press(surface, key, { ctrlKey: true, shiftKey });
+        await wait(() => q(selector), "open " + key);
+        await press(q(selector), "Escape");
+        expect(document.activeElement === surface, true, "restore editor focus after " + key);
+      }
+      if (inSource) await input(surface, "cat!");
+      else await append();
+      expect(dirty(), true, "edited before undo");
+      for (const [key, keyCode] of [["z", 90], ["w", 87]]) {
+        surface.dispatchEvent(new KeyboardEvent("keydown", {
+          key, keyCode, ctrlKey: true, bubbles: true, cancelable: true,
+        }));
+      }
+      await wait(() => !active(id) || prompt(), "undo and immediate close");
+      expect(prompt(), "", "no unsaved prompt after undo to disk");
+      expect(await read(id), "cat", "undo and close retained disk");
     }
     expect(errors.join(" / "), "", "WebView exceptions");
     return checks + " checks, autosave " + autosaveMs + " ms, " + navigator.userAgent;
