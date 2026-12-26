@@ -119,19 +119,25 @@ it("preserves independent source undo and redo across tab switches", () => {
   const onChange = vi.fn();
   const props = { onMarkdownChange: onChange, lineNumbers: false, zoom: 100 };
   const view = render(<SourceEditor {...props} markdown="alpha" history={a} />);
+  let active = a;
+  const display = (history: typeof a, markdown: string) => {
+    active = history;
+    view.rerender(<SourceEditor {...props} markdown={markdown} history={history} />);
+  };
+  onChange.mockImplementation((markdown: string) => display(active, markdown));
   const textarea = () => view.container.querySelector("textarea")!;
   fireEvent.change(textarea(), { target: { value: "alpha edit" } });
-  view.rerender(<SourceEditor {...props} markdown="beta" history={b} />);
+  display(b, "beta");
   fireEvent.change(textarea(), { target: { value: "beta edit" } });
   fireEvent.keyDown(textarea(), { key: "z", ctrlKey: true });
   expect(textarea().value).toBe("beta");
-  view.rerender(<SourceEditor {...props} markdown="alpha edit" history={a} />);
+  display(a, "alpha edit");
   fireEvent.keyDown(textarea(), { key: "z", ctrlKey: true });
   expect(textarea().value).toBe("alpha");
   expect(onChange).toHaveBeenLastCalledWith("alpha");
   fireEvent.keyDown(textarea(), { key: "z", ctrlKey: true });
   expect(textarea().value).toBe("alpha");
-  view.rerender(<SourceEditor {...props} markdown="beta" history={b} />);
+  display(b, "beta");
   fireEvent.keyDown(textarea(), { key: "z", ctrlKey: true, shiftKey: true });
   expect(textarea().value).toBe("beta edit");
   view.unmount();

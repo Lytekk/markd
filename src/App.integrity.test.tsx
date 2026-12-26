@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EventCallback } from "@tauri-apps/api/event";
 import type { Editor } from "@tiptap/core";
@@ -140,6 +141,22 @@ async function start(markdown: string) {
   await key("/");
   expect(source().value).toBe(markdown.replace(/\r\n?/g, "\n"));
 }
+
+it("never commits the departing Source text under a newly opened file's name", async () => {
+  disk.set(A, "draft A");
+  disk.set(B, "draft B");
+  const displayed: string[] = [];
+  render(<Profiler id="source" onRender={() => {
+    if (active()?.title === B && source()) displayed.push(source().value);
+  }}><App /></Profiler>);
+  await waitFor(() => expect(ready).toBe(true));
+  await open(A);
+  await key("/");
+  expect(source().value).toBe("draft A");
+  await open(B);
+  expect(source().value).toBe("draft B");
+  expect(new Set(displayed)).toEqual(new Set(["draft B"]));
+});
 
 async function click(label: string) {
   const button = await screen.findByRole("button", { name: label });

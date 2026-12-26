@@ -40,7 +40,7 @@ function renderHighlightSegments(text: string, syntax: SyntaxSpan[], ranges: Tex
 }
 
 export function SourceEditor({
-  markdown,
+  markdown: value,
   history: tabHistory,
   onHistory,
   onMarkdownChange,
@@ -49,29 +49,25 @@ export function SourceEditor({
   searchRanges,
   searchCurrent,
 }: SourceEditorProps) {
-  const localHistory = useRef(createEditHistory(markdown));
-  const history = tabHistory ?? localHistory.current;
+  const [localHistory] = useState(() => createEditHistory(value));
+  const history = tabHistory ?? localHistory;
   const historyRef = useRef(history);
   historyRef.current = history;
-  const [value, setValue] = useState(markdown);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const displayedHistoryRef = useRef<EditHistory | null>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    recordSourceEdit(history, markdown);
-    setValue(markdown);
-  }, [markdown, history]);
-
+  // The parent owns the displayed Markdown. Mirroring it via a passive
+  // effect committed the previous document under the arriving tab's name.
   useLayoutEffect(() => {
     const ta = textareaRef.current;
-    if (value !== markdown) return;
+    recordSourceEdit(history, value);
     if (ta && displayedHistoryRef.current !== history) {
       ta.setSelectionRange(history.current.start, history.current.end);
     }
     displayedHistoryRef.current = history;
-  }, [value, markdown, history]);
+  }, [value, history]);
 
   useEffect(() => {
     textareaRef.current?.focus();
@@ -80,7 +76,6 @@ export function SourceEditor({
   const handleChange = useCallback(
     (e: React.ChangeEvent<HTMLTextAreaElement>) => {
       recordSourceEdit(history, e.target.value, e.target.selectionStart, e.target.selectionEnd, (e.nativeEvent as InputEvent).inputType);
-      setValue(e.target.value);
       onMarkdownChange(e.target.value);
     },
     [onMarkdownChange, history],
@@ -107,7 +102,6 @@ export function SourceEditor({
         const ta = e.currentTarget;
         const next = applySourceCommand(value, { start: ta.selectionStart, end: ta.selectionEnd }, command);
         recordSourceEdit(history, next.text, next.start, next.end);
-        setValue(next.text);
         onMarkdownChange(next.text);
         requestAnimationFrame(() => {
           if (historyRef.current === history && textareaRef.current === ta) revealRange(ta, next);
@@ -121,7 +115,6 @@ export function SourceEditor({
         if (onHistory) { onHistory(redo); return; }
         const next = travelEditHistory(history, redo);
         if (next) {
-          setValue(next.text);
           onMarkdownChange(next.text);
           const textarea = e.currentTarget;
           requestAnimationFrame(() => {
@@ -140,7 +133,6 @@ export function SourceEditor({
         const newValue =
           value.substring(0, start) + "  " + value.substring(end);
         recordSourceEdit(history, newValue, start + 2);
-        setValue(newValue);
         onMarkdownChange(newValue);
         requestAnimationFrame(() => {
           if (textareaRef.current === textarea && historyRef.current === history) {
@@ -242,7 +234,7 @@ export function SourceEditor({
 
   // Never paint stale colored text over live typing. Until the coalesced
   // tokenizer catches up, render the exact current text with its base color.
-  const [syntax, setSyntax] = useState(() => ({ text: markdown, spans: sourceSyntax(markdown) }));
+  const [syntax, setSyntax] = useState(() => ({ text: value, spans: sourceSyntax(value) }));
   useEffect(() => {
     if (syntax.text === value) return;
     const timer = window.setTimeout(() => setSyntax({ text: value, spans: sourceSyntax(value) }), 60);
