@@ -451,11 +451,10 @@ body {
   text-overflow: ellipsis;
 }
 
-/* Keyboard shortcuts in menus and the command palette. Snippet triggers
-   live inside a separate line and keep their existing treatment. */
+/* Keyboard shortcuts in menus and pickers, including snippet triggers. */
 .markd-menubar-shortcut,
 .markd-context-shortcut,
-.markd-command-item > .markd-command-hint {
+.markd-command-hint {
   color: var(--primary-color);
   font: 600 13px/1.2 var(--font-family);
   white-space: nowrap;
@@ -1405,22 +1404,16 @@ body {
 
 .markd-command-item.selected {
   background: var(--primary-color, #4a90d9);
-  color: #fff;
-}
-
-.markd-command-item.selected > :is(.markd-command-label, .markd-command-hint) {
   color: var(--bg-color);
 }
 
-.markd-snippet-line .markd-command-hint {
-  font-size: 11px;
-  opacity: 0.6;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+.markd-command-item.selected .markd-command-hint {
+  color: inherit;
 }
 
-.markd-command-item.selected .markd-snippet-line .markd-command-hint {
-  opacity: 0.85;
+.markd-snippet-line .markd-command-hint {
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
 }
 
 .markd-command-empty {
@@ -1435,14 +1428,11 @@ body {
 .markd-command-item.markd-command-action {
   margin-top: 6px;
   border-top: 1px solid var(--border-color, rgba(0, 0, 0, 0.12));
-  color: var(--primary-color, #4a90d9);
   font-weight: 500;
 }
 .markd-command-item.markd-command-action:not(.selected) {
+  color: var(--primary-color, #4a90d9);
   background: var(--hover-bg, rgba(127, 127, 127, 0.06));
-}
-.markd-command-item.markd-command-action.selected {
-  color: #fff;
 }
 
 /* Tab quick-switch rows (Ctrl+Shift+E) — reuse .markd-command-item layout, add a
@@ -1469,15 +1459,17 @@ body {
   background: var(--primary-color, #4a90d9);
 }
 .markd-command-item.selected .markd-tab-switcher-dot.dirty {
-  background: #fff;
+  background: currentColor;
 }
 .markd-tab-switcher-dir {
-  font-size: 11px;
-  opacity: 0.55;
+  font-size: 12px;
+  opacity: 0.75;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .markd-command-item.selected .markd-tab-switcher-dir {
-  opacity: 0.85;
+  opacity: 1;
 }
 
 /* Snippet picker rows (Ctrl+Space) — two lines: label + trigger hint on top,
@@ -1494,17 +1486,18 @@ body {
   justify-content: space-between;
   align-items: baseline;
   gap: 16px;
+  overflow-wrap: anywhere;
 }
 .markd-snippet-preview {
-  font-size: 11px;
-  opacity: 0.5;
+  font-size: 12px;
+  opacity: 0.75;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   font-family: var(--mono-font, ui-monospace, monospace);
 }
 .markd-command-item.selected .markd-snippet-preview {
-  opacity: 0.8;
+  opacity: 1;
 }
 
 /* Snippet manager modal — reuses .markd-modal-backdrop + .markd-modal-btn. */
