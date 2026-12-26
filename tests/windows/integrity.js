@@ -540,6 +540,61 @@
       expect(source().value, "unsaved", "special mode draft");
       await button("OK");
     }
+    // Run both directions without manually refocusing a row after a move.
+    // The middle child and reference syntax must survive the real disk path.
+    const a = '# A\n\n[cat](https://example.com "hover")\n\n## child\n\n* [X] keep';
+    const b = '# B\n\n[cat][id]';
+    const c = '# C\n\nbody C';
+    const sections = (order) => order.join("\n\n") + '\n\n[id]: /doc "ref title"';
+    await mode(false);
+    await open(60, sections([a, b, c]));
+    await press(q("#write"), "2", { altKey: true });
+    const rows = () => Array.from(document.querySelectorAll(".markd-outline-item"));
+    await wait(() => rows().length === 4, "all Outline rows");
+    rows()[0].focus();
+    for (const [key, index] of [["ArrowDown", 1], ["ArrowDown", 2], ["ArrowUp", 1]]) {
+      document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
+        key, altKey: true, bubbles: true, cancelable: true,
+      }));
+      await pause(80);
+      expect(rows().indexOf(document.activeElement), index, "focus followed A");
+      expect(document.activeElement.querySelector(".markd-outline-text")?.textContent, "A", "moved heading");
+    }
+    const moved = sections([b, a, c]);
+    await shortcut("s");
+    await saved(60, moved);
+    await shortcut("w");
+    await open(60);
+    await mode(true);
+    expect(source().value, moved, "reopened subtree, link and definition");
+
+    for (const inSource of [false, true]) {
+      const id = inSource ? 62 : 61;
+      await open(id, "cat");
+      await mode(inSource);
+      const surface = source() ?? q("#write");
+      for (const [key, shiftKey, selector] of [
+        ["f", false, '[placeholder="Find..."]'], ["h", false, '[placeholder="Replace..."]'],
+        ["p", true, ".markd-command-input"], ["e", true, ".markd-command-input"],
+        [" ", false, ".markd-command-input"],
+      ]) {
+        await press(surface, key, { ctrlKey: true, shiftKey });
+        await wait(() => q(selector), "open " + key);
+        await press(q(selector), "Escape");
+        expect(document.activeElement === surface, true, "restore editor focus after " + key);
+      }
+      if (inSource) await input(surface, "cat!");
+      else await append();
+      expect(dirty(), true, "edited before undo");
+      for (const [key, keyCode] of [["z", 90], ["w", 87]]) {
+        surface.dispatchEvent(new KeyboardEvent("keydown", {
+          key, keyCode, ctrlKey: true, bubbles: true, cancelable: true,
+        }));
+      }
+      await wait(() => !active(id) || prompt(), "undo and immediate close");
+      expect(prompt(), "", "no unsaved prompt after undo to disk");
+      expect(await read(id), "cat", "undo and close retained disk");
+    }
     expect(errors.join(" / "), "", "WebView exceptions");
     return checks + " checks, autosave " + autosaveMs + " ms, " + navigator.userAgent;
   }

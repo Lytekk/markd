@@ -206,6 +206,96 @@ describe("application shortcuts with editor focus", () => {
     });
   };
 
+  it.each(["Rich", "Source"])("returns focus and selection on Escape from every picker and search in %s", async mode => {
+    await start("another");
+    disk.set(B, "one cat two");
+    await open(B);
+    if (mode === "Rich") {
+      await key("/");
+      await waitFor(() => expect(editor().view.dom).toHaveFocus());
+      act(() => { editor().commands.setTextSelection({ from: 5, to: 8 }); });
+    } else {
+      source().focus();
+      source().setSelectionRange(4, 7);
+    }
+    const origin = mode === "Rich" ? editor().view.dom : source();
+    for (const [chord, shift, placeholder] of [
+      ["f", false, "Find..."],
+      ["h", false, "Replace..."],
+      ["p", true, "Type a command…"],
+      ["e", true, "Search tabs by name…"],
+      [" ", false, "Insert a snippet…"],
+    ] as const) {
+      fireEvent.keyDown(origin, { key: chord, ctrlKey: true, shiftKey: shift });
+      const input = await screen.findByPlaceholderText(placeholder);
+      if (chord === "h") input.focus();
+      await waitFor(() => expect(input).toHaveFocus());
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(input).not.toBeInTheDocument();
+      expect(origin).toHaveFocus();
+      if (mode === "Rich") expect(editor().state.selection).toMatchObject({ from: 5, to: 8 });
+      else expect([source().selectionStart, source().selectionEnd]).toEqual([4, 7]);
+    }
+    expect(active()).not.toHaveClass("dirty");
+    expect(writes).toHaveLength(0);
+  });
+
+  it("returns to a focused search field when a picker is dismissed over it", async () => {
+    await start("cat");
+    await key("h");
+    const replacement = screen.getByPlaceholderText("Replace...");
+    replacement.focus();
+    fireEvent.keyDown(replacement, { key: "p", ctrlKey: true, shiftKey: true });
+    const input = await screen.findByPlaceholderText("Type a command…");
+    await waitFor(() => expect(input).toHaveFocus());
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(replacement).toHaveFocus();
+    fireEvent.keyDown(replacement, { key: "Escape" });
+    expect(source()).toHaveFocus();
+  });
+
+  it.each(["Rich", "Source"])("closes immediately after undo to disk in %s without a stale dirty prompt", async mode => {
+    await start("cat");
+    if (mode === "Rich") {
+      await key("/");
+      act(() => { editor().view.dispatch(editor().state.tr.insertText("x", 4)); });
+    } else type("catx");
+    expect(active()).toHaveClass("dirty");
+    const surface = mode === "Rich" ? editor().view.dom : source();
+    // Send both events before a React effect or the Rich revert debounce can run.
+    await act(async () => {
+      fireEvent.keyDown(surface, { key: "z", keyCode: 90, ctrlKey: true });
+      fireEvent.keyDown(surface, { key: "w", keyCode: 87, ctrlKey: true });
+    });
+    expect(screen.queryByText("Unsaved Changes")).toBeNull();
+    // A single, new Untitled buffer has no tab strip.
+    expect(tabs().some(tab => tab.title === A)).toBe(false);
+    expect(mode === "Rich" ? editor().getText() : source().value).toBe("");
+    expect(writes).toHaveLength(0);
+    await open(A);
+    if (mode === "Rich") await key("/");
+    expect(source().value).toBe("cat");
+  });
+
+  it("protects a still-dirty Rich history target even when only link spelling differs", async () => {
+    const original = '[cat](https://example.com "one")';
+    const changed = '[cat](https://example.com "two")';
+    await start(original);
+    type(changed);
+    await key("/");
+    act(() => { editor().view.dispatch(editor().state.tr.insertText("!", 4)); });
+    await act(async () => {
+      editor().commands.undo();
+      fireEvent.keyDown(window, { key: "w", ctrlKey: true });
+    });
+    expect(screen.getByText("Unsaved Changes")).toBeInTheDocument();
+    await click("Cancel");
+    await key("/");
+    expect(source().value).toBe(changed);
+    expect(disk.get(A)).toBe(original);
+    expect(writes).toHaveLength(0);
+  });
+
   it("cycles tabs from Source without replacing either selection with spaces", async () => {
     await start("first");
     disk.set(B, "second");

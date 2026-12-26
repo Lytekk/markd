@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { filterCommands, type Command } from "@/lib/command-palette";
 
 interface CommandPaletteProps {
@@ -33,17 +33,20 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const originRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLUListElement>(null);
 
   const filtered = useMemo(() => filterCommands(commands, query), [commands, query]);
 
-  // Reset and focus each time the palette opens.
-  useEffect(() => {
+  // Capture the invoker before moving focus, including when a picker is
+  // launched from another control such as the Replace field.
+  useLayoutEffect(() => {
     if (!open) return;
+    const origin = document.activeElement;
+    originRef.current = origin instanceof HTMLElement ? origin : null;
     setQuery("");
     setSelected(0);
-    const id = requestAnimationFrame(() => inputRef.current?.focus());
-    return () => cancelAnimationFrame(id);
+    inputRef.current?.focus();
   }, [open]);
 
   // Keep the highlight within bounds as the filtered list shrinks/grows.
@@ -62,16 +65,25 @@ export function CommandPalette({
 
   if (!open) return null;
 
+  const close = () => {
+    // Restore synchronously so the next keystroke reaches its destination.
+    // A chosen command may immediately transfer focus to a new dialog.
+    const origin = originRef.current;
+    originRef.current = null;
+    if (origin?.isConnected) origin.focus({ preventScroll: true });
+    onClose();
+  };
+
   const run = (command: Command | undefined) => {
     if (!command) return;
-    onClose();
+    close();
     void command.run();
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Escape") {
       e.preventDefault();
-      onClose();
+      close();
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
       setSelected((s) => Math.min(s + 1, filtered.length - 1));
@@ -85,7 +97,7 @@ export function CommandPalette({
   };
 
   return (
-    <div className="markd-modal-backdrop" onMouseDown={onClose}>
+    <div className="markd-modal-backdrop" onMouseDown={(e) => { e.preventDefault(); close(); }}>
       <div
         className="markd-command-palette"
         role="dialog"

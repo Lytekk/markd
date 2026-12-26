@@ -104,7 +104,7 @@ function isTauri(): boolean {
 }
 
 // How long after the last edit to test whether the doc returned to the saved
-// state. Long enough to coalesce undo bursts, short enough to feel instant.
+// state. Coalesce ordinary typing. History restores already know their target.
 const REVERT_CHECK_MS = 250;
 // Word/char counting is O(document); this coalesces it to the end of a typing
 // burst so the status bar still feels live without paying per keystroke.
@@ -139,7 +139,6 @@ export function App() {
   const [heldModifier, setHeldModifier] = useState<"ctrl" | "alt" | null>(null);
   const [findReplaceOpen, setFindReplaceOpen] = useState(false);
   const [findReplaceShowReplace, setFindReplaceShowReplace] = useState(false);
-  const paletteOrigin = useRef<HTMLElement | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [tabSwitcherOpen, setTabSwitcherOpen] = useState(false);
   const [snippetPickerOpen, setSnippetPickerOpen] = useState(false);
@@ -257,6 +256,22 @@ export function App() {
   const statsTimerRef = useRef<number | null>(null);
   const statsWorkerClientRef = useRef<MarkdownStatsWorkerClient | null>(null);
 
+  // Close/reload guards consult BOTH synchronous owners, even before React
+  // commits the next dirty-state mirror. Settle them together on a revert.
+  const markReverted = useCallback(() => {
+    fileStateRef.current.markClean();
+    fileTabsRef.current.markTabClean();
+  }, []);
+
+  const richMatchesSaved = useCallback((doc: PMNode) => {
+    const fs = fileStateRef.current.getCurrentState();
+    // A detached file may be the only copy. Identical rendered nodes can
+    // also hide differences in Markdown spelling, titles or definitions.
+    return canRevertClean(fs.filePath, fs.savedContent) &&
+      docMatchesSaved(doc, savedDocRef.current, frontmatterRef.current, savedFrontmatterRef.current) &&
+      matchesSavedView(editHistoryRef.current, fs.savedContent);
+  }, []);
+
   const editor = useEditor({
     extensions: [
       ...getExtensions({ getFileDir: () => fileDirRef.current, editingBridge: {
@@ -273,7 +288,16 @@ export function App() {
     ],
     content: "",
     onTransaction: ({ editor: ed, transaction }) => {
-      if (transaction.getMeta("sharedHistoryRestore")) attachRenderedState(editHistoryRef.current.current, ed.state);
+      if (transaction.getMeta("sharedHistoryRestore")) {
+        // Settle once, after the target has been applied. Unlike onUpdate
+        // this also runs when only source spelling or frontmatter changed.
+        if (revertCheckTimerRef.current) clearTimeout(revertCheckTimerRef.current);
+        attachRenderedState(editHistoryRef.current.current, ed.state);
+        fileTabsRef.current.markTabDirty();
+        if (richMatchesSaved(ed.state.doc)) markReverted();
+        else fileStateRef.current.markDirty();
+        return;
+      }
       if (!sourceModeRef.current && !transaction.docChanged && (transaction.selectionSet || transaction.storedMarksSet)) {
         editHistoryRef.current.group = undefined;
         attachRenderedState(editHistoryRef.current.current, ed.state);
@@ -281,9 +305,8 @@ export function App() {
       }
     },
     onUpdate: ({ editor: ed, transaction }) => {
-      if (sourceModeRef.current) return;
-      if (!transaction.getMeta("sharedHistoryRestore")) recordRenderedEdit(editHistoryRef.current, ed, frontmatterRef.current, transaction);
-      else attachRenderedState(editHistoryRef.current.current, ed.state);
+      if (sourceModeRef.current || transaction.getMeta("sharedHistoryRestore")) return;
+      recordRenderedEdit(editHistoryRef.current, ed, frontmatterRef.current, transaction);
       fileState.markDirty();
       fileTabsRef.current.markTabDirty();
       // Debounced revert check: if the doc returns to the saved baseline
@@ -291,22 +314,12 @@ export function App() {
       if (revertCheckTimerRef.current) clearTimeout(revertCheckTimerRef.current);
       const revision = fileState.getContentRevision();
       revertCheckTimerRef.current = setTimeout(() => {
-        // canRevertClean: a detached buffer (file trashed) keeps a stale
-        // baseline that may still match — matching must NOT clear the
-        // unsaved-changes guard there (the buffer can be the only copy).
         const fs = fileStateRef.current.getCurrentState();
         if (
           fs.isDirty && revision === fileStateRef.current.getContentRevision() &&
-          canRevertClean(fs.filePath, fs.savedContent) &&
-          docMatchesSaved(
-            ed.state.doc,
-            savedDocRef.current,
-            frontmatterRef.current,
-            savedFrontmatterRef.current,
-          ) &&
-          matchesSavedView(editHistoryRef.current, fs.savedContent)
+          richMatchesSaved(ed.state.doc)
         ) {
-          fileStateRef.current.markClean();
+          markReverted();
         }
       }, REVERT_CHECK_MS);
     },
@@ -932,7 +945,7 @@ export function App() {
       const matches = matchesSavedView(editHistoryRef.current, fs.savedContent, saved) ||
         !sourceModeIsDirty(md, saved, sourceEntryMdRef.current, sourceEntryDirtyRef.current,
           textareaText(sourceEntrySavedRef.current));
-      if (matches && canRevertClean(fs.filePath, fs.savedContent)) fileState.markClean();
+      if (matches && canRevertClean(fs.filePath, fs.savedContent)) markReverted();
       // Word/char counting walks the whole buffer. Running it per keystroke cost
       // tens of milliseconds a character on a large document, to update a status
       // bar nobody reads mid-word. Coalesce to the end of the typing burst.
@@ -946,7 +959,7 @@ export function App() {
         dispatchMarkdownStats(latest);
       }, STATS_COALESCE_MS);
     },
-    [fileState.markDirty, fileState.markClean, dispatchMarkdownStats],
+    [fileState.markDirty, markReverted, dispatchMarkdownStats],
   );
 
   historyTravelRef.current = (redo, { editor: ed, tr, dispatch }) => {
@@ -972,12 +985,6 @@ export function App() {
       tr.setSelection(restored.selection.getBookmark().resolve(tr.doc));
       tr.setStoredMarks(restored.storedMarks);
       tr.setMeta("sharedHistoryRestore", true).setMeta("addToHistory", false).scrollIntoView();
-      // Raw spelling/frontmatter can change while the parsed doc stays equal;
-      // TipTap omits onUpdate in that case, but this is still an unsaved edit.
-      fileState.markDirty();
-      fileTabsRef.current.markTabDirty();
-      const fs = fileStateRef.current.getCurrentState();
-      if (canRevertClean(fs.filePath, fs.savedContent) && matchesSavedView(history, fs.savedContent)) fileState.markClean();
     }
     return true;
   };
@@ -2112,7 +2119,6 @@ export function App() {
             break;
           case "palette":
             e.preventDefault();
-            paletteOrigin.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
             setCommandPaletteOpen((o) => !o);
             break;
           case "files":
@@ -2862,6 +2868,11 @@ export function App() {
   const handleCloseFindReplace = useCallback(() => {
     setFindReplaceOpen(false);
     editor?.commands.clearDecorations();
+    if (sourceModeRef.current) {
+      document.querySelector<HTMLTextAreaElement>(".markd-source-textarea")?.focus({ preventScroll: true });
+    } else {
+      editor?.view.focus();
+    }
   }, [editor]);
 
   // Footer filename mirrors the active tab's label (incl. the parent-dir
@@ -3067,12 +3078,7 @@ export function App() {
           { id: "zoom-in", label: "Zoom In", hint: shortcut("zoomIn"), run: zoomIn },
           { id: "zoom-out", label: "Zoom Out", hint: shortcut("zoomOut"), run: zoomOut },
           { id: "zoom-reset", label: "Reset Zoom", hint: shortcut("zoomReset"), run: resetZoom },
-          { id: "shortcuts", label: "Keyboard Shortcuts", keywords: "help hotkeys keys bindings", run: () => {
-            // The palette input disappears in this commit. Let the dialog
-            // restore the original editor or control instead of that input.
-            paletteOrigin.current?.focus({ preventScroll: true });
-            keyboardShortcutsModal();
-          } },
+          { id: "shortcuts", label: "Keyboard Shortcuts", keywords: "help hotkeys keys bindings", run: () => { keyboardShortcutsModal(); } },
           ...(editor
             ? [
                 { id: "h1", label: "Heading 1", keywords: "title section", run: () => runEditingCommand("Heading 1", () => { editor.chain().focus().toggleHeading({ level: 1 }).run(); }) },
