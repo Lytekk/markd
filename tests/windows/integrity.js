@@ -86,6 +86,42 @@
     expect(await read(id), expected, "disk " + id);
   }
 
+  // Measure the actual WebView layout. In particular, increasing the old
+  // badge font alone makes adjacent Alt+number hints overlap.
+  async function checkHints(editor, key, selector, count) {
+    const folder = q('[title="Open Folder"]');
+    const folderX = folder.getBoundingClientRect().x;
+    const editorY = editor.getBoundingClientRect().y;
+    await press(editor, key, key === "Control" ? { ctrlKey: true } : { altKey: true });
+    const hints = Array.from(document.querySelectorAll(selector + " .markd-hotkey-hint"));
+    expect(hints.length, count, key + " hint count");
+    let previous;
+    for (const hint of hints) {
+      const style = getComputedStyle(hint);
+      const box = hint.getBoundingClientRect();
+      const button = hint.closest("button");
+      const bounds = button.getBoundingClientRect();
+      const row = hint.closest(".markd-topbar, .markd-sidebar-header").getBoundingClientRect();
+      expect(parseFloat(style.fontSize) >= 13 && style.opacity === "1", true, "readable " + hint.textContent);
+      expect(!previous || box.left > previous.right || box.top > previous.bottom,
+        true, "separate hint " + hint.textContent);
+      expect(box.width > 0 && box.height > 0 && box.left >= row.left && box.right <= row.right,
+        true, "visible hint " + hint.textContent);
+      expect(box.left >= bounds.left && box.right <= bounds.right &&
+        box.top >= bounds.top && box.bottom <= bounds.bottom, true, "hint fits its control");
+      expect(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)?.closest("button"),
+        button, "visible hint points to " + hint.textContent);
+      const icon = button.querySelector("svg");
+      if (icon) expect(icon.getBoundingClientRect().bottom <= box.top, true, "icon stays visible");
+      previous = box;
+    }
+    expect(folder.getBoundingClientRect().x, folderX, "folder action stays in place");
+    expect(editor.getBoundingClientRect().y, editorY, "editor stays in place");
+    expect(document.activeElement, editor, "hints keep editor focus");
+    editor.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true }));
+    await wait(() => !q(".markd-hotkey-hint"), "release " + key);
+  }
+
   async function run() {
     await wait(() => q("#write")?.editor && active(0), "launch", 20000);
     const wsl = /^\\\\wsl(\.localhost|\$)\\/i.test(q(".markd-tab.active").title);
@@ -243,6 +279,17 @@
     await mode(true);
     expect(source().value, "draft B", "Save As did not strike text");
 
+    await checkHints(source(), "Control", ".markd-toolbar", 12);
+    await checkHints(source(), "Alt", ".markd-sidebar-tabs", 2);
+    // Minimum 640px window with the 260px sidebar open.
+    const topbar = q(".markd-topbar");
+    topbar.style.width = "380px";
+    try {
+      await checkHints(source(), "Control", ".markd-toolbar", 12);
+    } finally {
+      topbar.style.removeProperty("width");
+    }
+
     // The bridge can't generate a trusted keypress. Use the DOM button's
     // activation behavior and dispatch navigation keys at the focused node.
     const help = Array.from(document.querySelectorAll(".markd-menubar-label"))
@@ -276,6 +323,8 @@
     await press(q('[placeholder="Find..."]'), "Escape");
     expect(!!q(".markd-find-replace"), false, "Escape in Find field");
     await mode(false);
+    await checkHints(q("#write"), "Control", ".markd-toolbar", 12);
+    await checkHints(q("#write"), "Alt", ".markd-sidebar-tabs", 2);
     q("#write").editor.commands.selectAll();
     await press(q("#write"), "i", { ...mod, keyCode: 73 });
     expect(q("#write em")?.textContent, "draft B", "Rich italic");
