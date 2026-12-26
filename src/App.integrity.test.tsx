@@ -21,6 +21,7 @@ let onDiskEvent: EventCallback<string> | undefined;
 let afterWrite: (() => Promise<void>) | undefined;
 let beforeWrite: (() => Promise<void>) | undefined;
 let beforePicker: (() => Promise<void>) | undefined;
+let updateIpc: ((action: string) => unknown) | undefined;
 let rename: ((from: string, to: string) => Promise<void>) | undefined;
 let folder: string | undefined;
 let opened: string;
@@ -42,6 +43,7 @@ beforeEach(() => {
   onOpenFile = undefined;
   onDiskEvent = undefined;
   beforeWrite = afterWrite = beforePicker = undefined;
+  updateIpc = undefined;
   rename = folder = undefined;
   const callbacks: EventCallback<string>[] = [];
   picker = null;
@@ -64,6 +66,7 @@ beforeEach(() => {
     unregisterCallback() {},
     convertFileSrc: (path: string) => "data:," + path,
     async invoke(cmd: string, args: ((typeof writes)[number] & { from: string; to: string }) | { event: string; handler: number }) {
+      if (cmd.startsWith("plugin:updater|")) return updateIpc?.(cmd.split("|")[1]!);
       if (args && "event" in args) {
         if (cmd === "plugin:event|listen" && args.event === "open-file-in-tab") {
           onOpenFile = callbacks[args.handler - 1];
@@ -196,6 +199,92 @@ async function click(label: string) {
   const button = await screen.findByRole("button", { name: label });
   await act(async () => { fireEvent.click(button); });
 }
+
+describe("updater exit protection", () => {
+  async function chooseInstall(download?: Promise<number>, install?: () => void) {
+    const calls: string[] = [];
+    updateIpc = action => {
+      calls.push(action);
+      if (action === "check") return { rid: 20, version: "99.0.0" };
+      if (action === "download") return download ?? 21;
+      if (action === "install") return install?.();
+    };
+    fireEvent.click(screen.getByText("Help"));
+    fireEvent.click(screen.getByText("Check for Updates…"));
+    const installButton = await screen.findByText("Install Now");
+    await act(async () => { fireEvent.click(installButton); });
+    return calls;
+  }
+
+  it.each(["active", "background"])("does not exit over an unsaved %s draft", async owner => {
+    await start("disk");
+    type("local draft");
+    if (owner === "background") {
+      disk.set(B, "other");
+      await open(B);
+    }
+    expect(await chooseInstall()).toEqual(["check"]);
+    expect(screen.getByText("Update Postponed")).toBeInTheDocument();
+    await click("OK");
+    if (owner === "background") await key("Tab");
+    expect(source().value).toBe("local draft");
+    expect(disk.get(A)).toBe("disk");
+    expect(writes).toHaveLength(0);
+  });
+
+  it("rechecks the actual tab set after a download", async () => {
+    await start("disk");
+    const gate = pending();
+    const calls = await chooseInstall(gate.promise.then(() => 21));
+    expect(calls).toEqual(["check", "download"]);
+    await key("n");
+    type("new untitled draft");
+    await act(async () => gate.release());
+    expect(screen.getByText("Update Postponed")).toBeInTheDocument();
+    expect(calls).toEqual(["check", "download"]);
+    await click("OK");
+    expect(source().value).toBe("new untitled draft");
+    expect(writes).toHaveLength(0);
+  });
+
+  it("blocks an in-flight write even after undo returns to the disk text", async () => {
+    await start("disk");
+    const gate = pending();
+    beforeWrite = () => gate.promise;
+    type("saving");
+    await key("s");
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await key("z");
+    expect(active()).not.toHaveClass("dirty");
+    try {
+      expect(await chooseInstall()).toEqual(["check"]);
+      expect(screen.getByText("Update Postponed")).toBeInTheDocument();
+      await click("OK");
+    } finally {
+      await act(async () => gate.release());
+    }
+  });
+
+  it("hands off a clean session and restores editing if installation fails", async () => {
+    await start("disk");
+    const root = document.querySelector<HTMLElement>(".markd-app")!;
+    const gate = pending();
+    const calls = await chooseInstall(undefined, async () => {
+      await gate.promise;
+      throw Error("installer unavailable");
+    });
+    expect(calls).toEqual(["check", "download", "install"]);
+    expect(root.inert).toBe(true);
+    await key("n");
+    expect(tabs()).toHaveLength(1);
+    await act(async () => gate.release());
+    expect(await screen.findByText("Update Error")).toBeInTheDocument();
+    await click("OK");
+    expect(root.inert).toBe(false);
+    type("still editing");
+    expect(active()).toHaveClass("dirty");
+  });
+});
 
 describe("application shortcuts with editor focus", () => {
   const richKey = async (key: string, keyCode: number, extra: KeyboardEventInit = {}) => {

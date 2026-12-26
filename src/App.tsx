@@ -38,6 +38,7 @@ import { revealInFileManager } from "@/lib/reveal";
 import { useZoom } from "@/hooks/use-zoom";
 import { TabBar, type TabAction } from "@/components/TabBar";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import type { Update } from "@tauri-apps/plugin-updater";
 import { createFile, createFolder, exportAsHtml, exportAsPdf, isPathAuthorizationError, isPathUnavailableError, isSaveAsPending, openFile, pathExists, readFileByPath, renamePath, saveFileAs, saveToFile, trashPath } from "@/lib/file-system";
 import { ensureMdExtension, joinPath, parentPath, targetDirForEntry, validateName } from "@/lib/file-tree-ops";
 import {
@@ -134,6 +135,7 @@ function captureSourceSelection(history: EditHistory): void {
 }
 
 export function App() {
+  const appRoot = useRef<HTMLDivElement>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<"files" | "outline">("outline");
   const [heldModifier, setHeldModifier] = useState<"ctrl" | "alt" | null>(null);
@@ -1922,6 +1924,7 @@ export function App() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isModalOpen()) return;
+      if (appRoot.current?.inert) return;
       const action = appShortcut(e);
       if (action !== null) {
         if (action === "findSelection") {
@@ -2598,9 +2601,10 @@ export function App() {
       }
 
       let installWasChosen = false;
+      let update: Update | null = null;
       try {
         const { check } = await import("@tauri-apps/plugin-updater");
-        const update = await check();
+        update = await check();
         // Record only AFTER a successful check, so a thrown check() keeps
         // retrying rather than being debounced away with a stale marker.
         localStorage.setItem(
@@ -2653,7 +2657,32 @@ export function App() {
         // (re-prompted via manual check); stale skips are inert by exact-match.
         if (choice !== "install") return;
         installWasChosen = true;
-        await update.downloadAndInstall();
+        // The Windows updater exits the process without onCloseRequested.
+        // Check again after the download, when other tabs or edits may exist.
+        const unsafeToExit = (): boolean => {
+          const ft = fileTabsRef.current;
+          const fs = fileStateRef.current;
+          return !!pendingRename.current || !!activeSaveOwnerRef.current || fs.hasPendingWrites() ||
+            quitFlowInFlightRef.current ||
+            liveDirtyTabs(ft.getTabsSnapshot(), ft.getActiveTabId(), fs.getCurrentState().isDirty).length > 0;
+        };
+        const postpone = () => messageModal(
+          "Save or close unsaved tabs and let any file operations finish. Then choose Help → Check for Updates.",
+          { title: "Update Postponed", kind: "info" },
+        );
+        if (unsafeToExit()) return postpone();
+        await update.download();
+        if (unsafeToExit()) return postpone();
+        const root = appRoot.current;
+        if (!root) return;
+        // Keep the editor usable throughout the download. Block input only
+        // during the final native handoff, which may take time or fail.
+        root.inert = true;
+        try {
+          await update.install();
+        } finally {
+          root.inert = false;
+        }
       } catch (err) {
         console.error("Update check failed:", err);
         if (shouldShowUpdateError(isManualRequested(), installWasChosen)) {
@@ -2663,6 +2692,9 @@ export function App() {
             kind: "error",
           });
         }
+      } finally {
+        // A postponed download still owns a native resource.
+        await update?.close().catch(err => console.warn("Update cleanup failed:", err));
       }
     });
   }, []);
@@ -2884,7 +2916,7 @@ export function App() {
   }, [fileTabs.tabs, fileTabs.activeTabId, fileState.fileName]);
 
   return (
-    <div className="markd-app" data-mod={heldModifier ?? undefined}>
+    <div ref={appRoot} className="markd-app" data-mod={heldModifier ?? undefined}>
       <Sidebar
         tree={fileState.dirTree}
         activeFilePath={fileState.filePath}
