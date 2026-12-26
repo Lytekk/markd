@@ -1,14 +1,17 @@
 import type { FileTab } from "@/hooks/use-file-tabs";
 import { queueFileWrite } from "./file-write-queue";
 import { resolveSaveContent } from "./markdown-fidelity";
-import type { SaveAsResult } from "./file-system";
+import type { saveToFile, saveFileAs } from "./file-system";
 import type { SaveOutcome } from "./save-outcome";
 
 type BackgroundTab = Pick<FileTab, "fileName" | "filePath" | "content" | "savedContent">;
 
 export interface BackgroundTabSaveDeps {
-  saveToFile: (path: string, content: string) => Promise<boolean>;
-  saveFileAs: (content: string, suggestedName: string) => Promise<SaveAsResult>;
+  saveToFile: typeof saveToFile;
+  saveFileAs: typeof saveFileAs;
+  isOpen?: (path: string) => boolean;
+  getBaseline?: () => string;
+  published?: (path: string, expected: string, content: string) => void;
 }
 
 export interface SavedBackgroundTab {
@@ -36,28 +39,33 @@ export interface BackgroundTabSaveResult {
  */
 export async function saveBackgroundTab(
   tab: BackgroundTab,
-  { saveToFile, saveFileAs }: BackgroundTabSaveDeps,
+  { saveToFile, saveFileAs, isOpen = () => false, getBaseline, published }: BackgroundTabSaveDeps,
   shouldWrite: () => boolean = () => true,
 ): Promise<BackgroundTabSaveResult> {
   const savedContent = resolveSaveContent(true, tab.savedContent, () => tab.content);
 
-  if (tab.filePath) {
-    const ok = await queueFileWrite(tab.filePath, async () => (
-      shouldWrite() ? saveToFile(tab.filePath!, savedContent) : null
-    ));
-    if (ok === null) return { outcome: "superseded" };
-    if (!ok) return { outcome: "failed" };
+  const path = tab.filePath;
+  if (path) {
+    const ok = await queueFileWrite(path, async () => {
+      if (!shouldWrite()) return null;
+      const expected = getBaseline?.() ?? tab.savedContent;
+      const result = await saveToFile(path, savedContent, { kind: "existing", content: expected });
+      if (result === true) published?.(path, expected, savedContent);
+      return result;
+    });
+    if (ok === null || !shouldWrite()) return { outcome: "superseded" };
+    if (ok !== true) return { outcome: ok === "conflict" ? "conflict" : "failed" };
     return {
       outcome: "written",
-      saved: { filePath: tab.filePath, fileName: tab.fileName, savedContent },
+      saved: { filePath: path, fileName: tab.fileName, savedContent },
     };
   }
 
   if (!shouldWrite()) return { outcome: "superseded" };
-  const result = await saveFileAs(savedContent, tab.fileName);
+  const result = await saveFileAs(savedContent, tab.fileName, { isCurrent: shouldWrite, isOpen });
   if (!shouldWrite()) return { outcome: "superseded" };
-  if (result.status === "cancelled") return { outcome: "cancelled" };
-  if (result.status === "failed") return { outcome: "failed" };
+  if (result.status !== "saved") return { outcome: result.status };
+  if (isOpen(result.path)) return { outcome: "in-use" };
   return {
     outcome: "written",
     saved: { filePath: result.path, fileName: result.name, savedContent },

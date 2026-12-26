@@ -8,23 +8,24 @@
 // it, so it can never be normalized or corrupted.
 
 export interface SplitMarkdown {
-  /** The frontmatter block including both `---` fences and the trailing newline, or "". */
+  /** Optional UTF-8 BOM followed by any YAML fences and their closing newline. */
   frontmatter: string;
   /** Everything after the frontmatter block (unchanged if there was none). */
   body: string;
 }
 
-// Opening `---` on line 1, lazy content, then a closing `---` or `...` line.
-const FRONTMATTER_RE = /^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/;
+// The closing fence is the first standalone --- or ... after the opener.
+const OPENING = /^\uFEFF?---[ \t]*(?:\r\n?|\n)/;
+const CLOSING = /(?:^|[\r\n])(?:---|\.\.\.)[ \t]*(?:\r\n?|\n|$)/;
 
 /** Split a leading YAML frontmatter block off the markdown, preserving it verbatim. */
 export function splitFrontmatter(md: string): SplitMarkdown {
-  const match = FRONTMATTER_RE.exec(md);
-  if (!match || match.index !== 0) return { frontmatter: "", body: md };
-  return {
-    frontmatter: md.slice(0, match[0].length),
-    body: md.slice(match[0].length),
-  };
+  const opening = OPENING.exec(md)?.[0];
+  const closing = opening && CLOSING.exec(md.slice(opening.length));
+  const length = opening && closing
+    ? opening.length + closing.index + closing[0].length
+    : md.startsWith("\uFEFF") ? 1 : 0;
+  return { frontmatter: md.slice(0, length), body: md.slice(length) };
 }
 
 /** Re-attach previously-stripped frontmatter to serialized body markdown. */

@@ -2,8 +2,8 @@ import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 
 // Wiring guard for the content-truth accessors — same static-assertion class as
-// tauri-capabilities.test.ts. The registration effect in App.tsx is untested
-// integration glue (no App-level harness), and a revert to reading the
+// tauri-capabilities.test.ts. This complements App.integrity.test.tsx by
+// checking each registration directly. A revert to reading the
 // ProseMirror editor directly would compile, pass every unit test, and silently
 // re-open the source-mode data-loss bug: tab snapshots, Ctrl+S, Save As, the 30s
 // autosave and the closed-tab stack would again capture the STALE editor doc
@@ -12,7 +12,7 @@ const app = readFileSync("src/App.tsx", "utf8");
 
 describe("source-truth wiring (src/App.tsx)", () => {
   it("registers BOTH getMarkdown accessors (save path + tab snapshots) through currentMarkdown", () => {
-    const wired = app.match(/registerGetMarkdown\(\(\) =>\s*currentMarkdown\(/g) ?? [];
+    const wired = app.match(/registerGetMarkdown\(\(\) =>\s*(?:\{[^{}]*?\breturn\s+)?currentMarkdown\(/g) ?? [];
     expect(wired).toHaveLength(2);
     // No registration may bypass the wrapper.
     const all = app.match(/registerGetMarkdown\(/g) ?? [];

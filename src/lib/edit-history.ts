@@ -2,6 +2,8 @@ import type { Editor } from "@tiptap/core";
 import type { EditorState, Transaction } from "@tiptap/pm/state";
 import { textareaText } from "./source-truth";
 import { joinFrontmatter } from "./frontmatter";
+import { preserveSource, type SourceBase } from "./source-preservation";
+import { REPLACE_ALL_META, type Replacement } from "./text-search";
 
 /** One session-only history per tab, shared by both editing surfaces. Rendered
  * snapshots keep persistent PM nodes; markdown is serialized only on demand. */
@@ -12,13 +14,33 @@ export interface EditSnapshot {
   rendered?: EditorState;
   origin?: "rendered" | "source";
   sourceSelectionMapped?: boolean;
+  /** Shared immutable anchor, never a linked chain of past snapshots. */
+  sourceBase?: SourceBase;
+  /** A typing run shares one immutable input. A change of marks ends it. */
+  basis?: SourceBase;
+  finishRun?: boolean;
+  projection?: SourceBase;
 }
 export interface EditHistory {
   past: EditSnapshot[];
   current: EditSnapshot;
   future: EditSnapshot[];
   group?: { kind: string; time: number; end: number };
+  /** The exact disk version for which save added the editor's missing LF. */
+  implicitFinalNewline?: string;
 }
+
+export function rememberSavedView(history: EditHistory, disk: string): void {
+  const view = history.current.text;
+  history.implicitFinalNewline = view && !view.endsWith("\n") && disk.length > view.length && view + "\n" === textareaText(disk)
+    ? disk : undefined;
+}
+
+export function matchesSavedView(history: EditHistory, disk: string, saved = textareaText(disk)): boolean {
+  const view = history.current.text;
+  return view === saved || (history.implicitFinalNewline === disk && saved.length === view.length + 1 && saved.startsWith(view));
+}
+
 export function createEditHistory(text: string): EditHistory {
   return { past: [], current: { text, start: 0, end: 0, origin: "source" }, future: [] };
 }
@@ -36,7 +58,7 @@ function record(history: EditHistory, snapshot: EditSnapshot, group?: { kind: st
   let sourceBytes = 0;
   for (let i = history.past.length - 1; i >= 0; i--) {
     const entry = history.past[i]!;
-    if (entry.origin !== "rendered") sourceBytes += entry.text.length;
+    sourceBytes += entry.origin === "rendered" ? entry.projection?.text.length ?? 0 : entry.text.length;
     if (i < history.past.length - 1 && sourceBytes > 2_000_000) {
       history.past.splice(0, i + 1);
       break;
@@ -54,19 +76,41 @@ export function recordSourceEdit(history: EditHistory, text: string, start = tex
 export function recordRenderedEdit(history: EditHistory, editor: Editor, frontmatter: string, transaction?: Transaction): void {
   const state = editor.state;
   if (history.current.rendered?.doc.eq(state.doc)) return;
-  let text: string | undefined;
   const doc = state.doc;
-  const serializer = editor.storage.markdown.serializer;
+  const prior = history.current.rendered?.doc ?? transaction?.before;
+  const sourceBase = history.current.sourceBase ??
+    (prior ? { text: history.current.text, doc: prior } : undefined);
   const step = transaction?.steps.length === 1 ? transaction.steps[0]!.toJSON() : null;
-  const inline = step?.stepType === "replace" && (!step.slice || step.slice.content?.every((node: { type: string }) => node.type === "text"));
+  const replacement: Replacement | undefined = transaction?.getMeta(REPLACE_ALL_META);
+  const inline = !replacement && step?.stepType === "replace" && (!step.slice || step.slice.content?.every((node: { type: string }) => node.type === "text"));
+  // Preserve a completed run of typing before a change of marks or structure:
+  // otherwise a single diff could span all the unrelated syntax in between.
+  // Adjacent typing remains lazy. Never close over previous snapshots.
+  const previous = history.current;
+  if (prior && previous.origin === "rendered" && (!inline || previous.finishRun) && !previous.projection) {
+    void previous.text;
+  }
+  const basis = previous.projection ?? previous.basis ?? sourceBase;
   const inserted = step?.slice?.content?.reduce((n: number, node: { text?: string }) => n + (node.text?.length ?? 0), 0) ?? 0;
   const typing = inline && !transaction?.getMeta("uiEvent") && !transaction?.getMeta("paste") && state.selection.empty &&
     history.current.rendered?.selection.empty && ((inserted === 1 && step.from === step.to) || (inserted === 0 && step.to - step.from === 1));
   const group = typing ? { kind: inserted ? "rendered:insert" : "rendered:delete", from: history.current.rendered!.selection.head, end: state.selection.head } : undefined;
-  record(history, {
-    get text() { return text ??= textareaText(joinFrontmatter(frontmatter, serializer.serialize(doc))); },
+  const snapshot: EditSnapshot = {
+    sourceBase, basis,
+    finishRun: !inline && prior?.childCount === doc.childCount,
+    get text() {
+      if (!this.projection) {
+        const text = sourceBase && doc.eq(sourceBase.doc)
+          ? sourceBase.text
+          : basis ? preserveSource(editor, basis, doc, replacement)
+          : textareaText(joinFrontmatter(frontmatter, editor.storage.markdown.serializer.serialize(doc)));
+        this.projection = { text, doc };
+      }
+      return this.projection.text;
+    },
     start: 0, end: 0, rendered: state, origin: "rendered",
-  }, group);
+  };
+  record(history, snapshot, group);
 }
 export function travelEditHistory(history: EditHistory, redo: boolean): EditSnapshot | undefined {
   history.group = undefined;

@@ -126,6 +126,7 @@ describe("native filesystem hardening wiring", () => {
   it("enforces Tauri's user-mediated filesystem scope for every renderer-controlled path command", () => {
     for (const command of [
       "read_file",
+      "save_target",
       "write_file",
       "read_dir",
       "create_file",
@@ -137,6 +138,22 @@ describe("native filesystem hardening wiring", () => {
     ]) {
       expect(functionBody(native, command)).toContain("ensure_allowed_path");
     }
+  });
+
+  it("resolves picker paths without widening the asset scope and requires a baseline for every write", () => {
+    const handlers = functionBody(native, "run");
+    expect(handlers).toMatch(/\bsave_target\s*,/);
+    expect(handlers).toMatch(/\bwrite_file\s*,/);
+    const picker = functionBody(native, "save_target");
+    expect(picker).toContain("file_ops::display_path");
+    expect(picker).toContain("file_ops::read_expected");
+    expect(picker).not.toContain("allow_document_assets");
+    expect(picker).not.toContain("read_file(");
+
+    const write = functionBody(native, "write_file");
+    expect(write).toMatch(/\bexpected\s*:\s*file_ops::ExpectedDisk\b/);
+    expect(write).toMatch(/file_ops::write_atomic\([^;]*&expected\s*,?\s*\)/);
+    expect(native).toContain("MARKD_DISK_CONFLICT");
   });
 
   it("checks a canonical existing parent before authorizing a new child path", () => {
@@ -256,7 +273,12 @@ describe("native filesystem hardening wiring", () => {
 
     // A matched existing tab is activated without content, so it must be given
     // the launch bytes or it stays unhydrated behind a real path.
-    expect(startup).toContain("if (!tab.isHydrated) ft.hydrateTab(tab.id, file.content);");
+    const launch = startup.indexOf("openLoadedFile(file.name, file.path, file.content)");
+    expect(launch).toBeGreaterThan(openAt);
+    expect(launch).toBeLessThan(hydrateAt);
+    const load = section(app, "const openLoadedFile", "const startupDone");
+    expect(load).toContain("ft.getTabsSnapshot()");
+    expect(load).toContain("if (!tab.isHydrated) ft.hydrateTab(tab.id, content);");
 
     // A modal in front of the editor would undo the whole point of going first.
     expect(startup.indexOf("Open Failed")).toBeGreaterThan(hydrateAt);

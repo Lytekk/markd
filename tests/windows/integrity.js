@@ -1,0 +1,345 @@
+// Runs inside the hidden WebView2 test window only. Check both DOM and bytes
+// read independently from the filesystem, including a fresh open after close.
+(() => {
+  const q = selector => document.querySelector(selector);
+  const call = (id, action, text = "") =>
+    window.__TAURI_INTERNALS__.invoke("fixture", { id, action, text });
+  const read = id => call(id, "read");
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const source = () => q(".markd-source-textarea");
+  const dirty = () => !!q(".markd-tab.active.dirty");
+  const active = id => q(".markd-tab.active")?.title.endsWith("case" + id + ".md");
+  const prompt = () => q(".markd-modal")?.textContent ?? "";
+  const errors = [];
+  addEventListener("error", e => errors.push(String(e.message)));
+  addEventListener("unhandledrejection", e => errors.push(String(e.reason)));
+  let checks = 0;
+  function expect(actual, expected, label) {
+    if (actual !== expected) throw Error(label + " " + JSON.stringify({ expected, actual }));
+    checks++;
+  }
+
+  async function wait(test, label, timeout = 8000) {
+    const t = performance.now();
+    while (!(await test())) {
+      if (performance.now() - t > timeout) throw Error("Timeout " + label);
+      await pause(30);
+    }
+  }
+
+  async function shortcut(key, shiftKey = false) {
+    window.dispatchEvent(new KeyboardEvent("keydown", {
+      key, shiftKey, ctrlKey: true, bubbles: true, cancelable: true,
+    }));
+    await pause(100);
+  }
+
+  async function input(el, value) {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, value);
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
+    await pause(80);
+  }
+
+  async function button(label) {
+    const find = () => Array.from(document.querySelectorAll(".markd-modal-btn"))
+      .find(el => el.textContent === label);
+    await wait(find, "dialog button " + label);
+    find().click();
+    await pause(130);
+  }
+
+  async function click(title) {
+    q('[title="' + title + '"]').click();
+    await pause(100);
+  }
+
+  async function mode(useSource) {
+    if (!!source() !== useSource) await shortcut("/");
+    await wait(() => !!source() === useSource, "mode change");
+  }
+
+  async function open(id, text) {
+    await call(id, text === undefined ? "reopen" : "open", text);
+    await wait(() => active(id), "open " + id);
+    await pause(150);
+  }
+
+  async function append() {
+    const ed = q("#write").editor;
+    ed.commands.setTextSelection(ed.state.doc.content.size - 1);
+    ed.commands.insertContent("!");
+    await pause(100);
+  }
+
+  async function saved(id, expected) {
+    await wait(() => active(id) && !dirty(), "save " + id);
+    expect(await read(id), expected, "disk " + id);
+  }
+
+  async function run() {
+    await wait(() => q("#write")?.editor && active(0), "launch", 20000);
+    const wsl = /^\\\\wsl(\.localhost|\$)\\/i.test(q(".markd-tab.active").title);
+    async function externalChange(id, text) {
+      await call(id, "outside", text);
+      // Local NTFS must deliver a real OS event. Only the optional WSL
+      // run may use the app's focus recovery when that event is absent.
+      if (wsl) {
+        await pause(400);
+        if (!prompt()) await call(id, "refocus");
+      }
+    }
+    const samples = [
+      '[link](https://example.com "hover")\n\ntail',
+      '[link][id]\n\n[id]: https://example.com "hover"\n\ntail',
+      '<!-- keep me -->\n\n- [x] done\n\nliteral \\$x\\$ and $y$\n\ntail',
+      '\ufeff---\r\ntitle: 你好\r\n---\r\n\r\ntail\r\n',
+      "~~~md\n```\n[id]: keep\n~~~\n\ntail",
+      "- one\n\n  $$x$$\n- two\n\ntail",
+      "\\[note]: keep\n\ntail",
+      "- [x] done\n\ntail",
+      "[link](https://example.com)\n\ntail",
+    ];
+    for (const [id, text] of samples.entries()) {
+      if (id) await open(id, text);
+      await mode(true);
+      expect(source().value, text.replaceAll("\r\n", "\n"), "initial " + id);
+      await mode(false);
+      await append();
+      await mode(true);
+      const edited = text.replace("tail", "tail!");
+      expect(source().value, edited.replaceAll("\r\n", "\n"), "rendered " + id);
+      await shortcut("s");
+      await saved(id, edited);
+      await shortcut("w");
+      await wait(() => !active(id), "close " + id);
+      await open(id);
+      await mode(true);
+      expect(source().value, edited.replaceAll("\r\n", "\n"), "reopen " + id);
+      await mode(false);
+      if (id < 2) expect(q("#write a")?.title, "hover", "reopened link title");
+    }
+
+    // Match the manual Untitled control, including a no-edit mode cycle.
+    for (const [i, text] of samples.slice(0, 2).entries()) {
+      const id = 30 + i;
+      await shortcut("n");
+      await mode(true);
+      await input(source(), text);
+      await mode(false);
+      await mode(true);
+      expect(source().value, text, "untitled control " + id);
+      await mode(false);
+      await append();
+      await mode(true);
+      expect(source().value, text + "!", "untitled tail " + id);
+      await call(id, "choose");
+      await shortcut("s");
+      await saved(id, text + "!\n");
+      await shortcut("w");
+      await open(id);
+      await mode(false);
+      expect(q("#write a")?.title, "hover", "new file title " + id);
+    }
+
+    await open(10, "old contents");
+    await mode(true);
+    await input(source(), "");
+    await open(11, "another tab");
+    await shortcut("w");
+    await wait(() => active(10), "restore empty tab");
+    expect(dirty(), true, "empty remains dirty");
+    expect(source().value, "", "empty remains empty");
+    await shortcut("s");
+    await saved(10, "");
+
+    await open(12, "cat");
+    await shortcut("h");
+    await input(q('[placeholder="Find..."]'), "cat");
+    await input(q('[placeholder="Replace..."]'), "X");
+    await externalChange(12, "dog cat");
+    await button("Reload from Disk");
+    await wait(() => source().value === "dog cat", "watcher reload");
+    await click("Replace All");
+    await shortcut("s");
+    await saved(12, "dog X");
+    await click("Close (Escape)");
+
+    await mode(false);
+    await open(13, "a $x$ b");
+    await shortcut("h");
+    await input(q('[placeholder="Find..."]'), "\\s+");
+    await input(q('[placeholder="Replace..."]'), " ");
+    await click("Regular Expression");
+    await click("Replace All");
+    await shortcut("s");
+    await saved(13, "a $x$ b");
+    await click("Close (Escape)");
+
+    await mode(true);
+    await open(14, "v0");
+    await input(source(), "held edit");
+    await shortcut("s");
+    await wait(async () => await call(14, "waiting") === "1", "held write");
+    await input(source(), "v2");
+    await shortcut("s");
+    await call(14, "release");
+    await saved(14, "v2");
+    expect(prompt(), "", "overlapping saves");
+
+    await open(15, "other");
+    await input(source(), "mine");
+    await call(14, "choose");
+    await shortcut("s", true);
+    await wait(() => prompt().includes("already open"), "open owner");
+    expect(await read(14), "v2", "other owner retained");
+    expect(dirty() && active(15), true, "Save As stays dirty");
+    await button("OK");
+    await call(16, "outside", "original");
+    await call(16, "choose");
+    await shortcut("s", true);
+    await wait(() => prompt().includes("Replace Existing"), "overwrite confirmation");
+    await call(16, "outside", "newer");
+    await button("Replace");
+    await wait(() => prompt().includes("disk changed"), "stale overwrite blocked");
+    expect(await read(16), "newer", "changed destination retained");
+    await button("OK");
+    await call(17, "choose");
+    await shortcut("s", true);
+    await saved(17, "mine");
+    expect(await read(15), "other", "old Save As source intact");
+
+    await open(22, "first version");
+    await input(source(), "held edit");
+    await call(23, "choose");
+    await shortcut("s", true);
+    await wait(async () => await call(22, "waiting") === "1", "Save As in flight");
+    await input(source(), "later edit");
+    await call(22, "release");
+    await wait(() => active(23) && dirty(), "new owner with newer edits");
+    expect(await read(23), "held edit", "Save As wrote first version");
+    expect(source().value, "later edit", "Save As kept new edit");
+    if (prompt().includes("Save Interrupted")) await button("OK");
+    await shortcut("s");
+    await saved(23, "later edit");
+    expect(await read(22), "first version", "Save As protected original");
+
+    await open(24, "previous");
+    await mode(false);
+    q("#write").editor.chain().selectAll().deleteSelection().run();
+    await open(25, "neighbor");
+    await shortcut("w");
+    await wait(() => active(24), "empty rich tab");
+    expect(q("#write").editor.state.doc.textContent, "", "empty rendered buffer");
+    expect(dirty(), true, "empty rendered buffer is dirty");
+    await shortcut("s");
+    await saved(24, "");
+
+    const rich = "cat \\$x\\$ cat [name][id] cat $z$ ![alt](p.png) <!-- note -->\n\n[id]: /u 'title'";
+    await open(26, rich);
+    await shortcut("h");
+    await input(q('[placeholder="Find..."]'), "cat");
+    await input(q('[placeholder="Replace..."]'), "dog");
+    await click("Replace All");
+    await click("Close (Escape)");
+    await shortcut("s");
+    await saved(26, rich.replaceAll("cat", "dog"));
+    await shortcut("w");
+    await open(26);
+    expect(q("#write a")?.title, "title", "mixed rich replacement reopened");
+
+    // Text, a reference label and invisible metadata can all contain
+    // the query. The spelling between the visible matches must survive.
+    const mixed = "__cat__ ![cat][id] Cat     CAT $cat$ <!-- cat --> [cat][id]\n\n[id]: /doc 'cat'";
+    const extended = "__cater__ ![cat][id] cater     cater $cat$ <!-- cat --> [cater][id]\n\n[id]: /doc 'cat'";
+    await open(27, mixed);
+    await shortcut("h");
+    await input(q('[placeholder="Find..."]'), "cat");
+    await input(q('[placeholder="Replace..."]'), "cater");
+    await click("Replace All");
+    await click("Close (Escape)");
+    await shortcut("s");
+    await saved(27, extended);
+    await shortcut("w");
+    await open(27);
+    expect(q("#write a")?.title, "cat", "title excluded from Replace All");
+    expect(q("#write a")?.textContent, "cater", "visible label replaced");
+    expect(q("#write img")?.alt, "cat", "image metadata unchanged");
+
+    // The first write of an empty file adds an LF without moving the
+    // editor. Undo must recognize the exact acknowledged revision.
+    await open(28, "");
+    await mode(true);
+    await input(source(), "first");
+    await shortcut("s");
+    await saved(28, "first\n");
+    await mode(false);
+    await append();
+    expect(dirty(), true, "edited after first save");
+    q("#write").editor.commands.undo();
+    await wait(() => !dirty(), "undo to first save");
+    expect(q("#write").editor.state.doc.textContent, "first", "restored first save");
+    await shortcut("w");
+    await open(28);
+    await mode(true);
+    expect(source().value, "first\n", "first save reopened");
+
+    await open(18, samples[1]);
+    await mode(false);
+    await append();
+    await wait(() => !dirty(), "autosave", 36000);
+    await saved(18, samples[1] + "!");
+
+    await open(19, "original");
+    await append();
+    await open(20, "foreground");
+    await call(19, "outside", "outside");
+    await shortcut("w", true);
+    await button("Save All");
+    await wait(() => prompt().includes("disk changed"), "background conflict");
+    expect(await read(19), "outside", "Save All kept external version");
+    expect(!!q('.markd-tab.dirty[title$="case19.md"]'), true, "Save All kept local draft");
+    await button("OK");
+
+    // A watcher decision cannot bless a newer version for queued writes.
+    await open(21, "v0");
+    await mode(true);
+    await input(source(), "held edit");
+    await shortcut("s");
+    await wait(async () => await call(21, "waiting") === "1", "racing write");
+    await input(source(), "my second edit");
+    await shortcut("s");
+    await externalChange(21, "external writer");
+    await button("Keep Current");
+    await call(21, "release");
+    await wait(() => prompt().includes("disk changed"), "rapid conflict");
+    await pause(300);
+    expect(await read(21), "external writer", "rapid saves kept external version");
+    expect(dirty(), true, "rapid saves still dirty");
+    expect(source().value, "my second edit", "rapid saves retained latest edit");
+    await button("OK");
+    expect(prompt(), "", "single conflict notice");
+    if (wsl) {
+      await open(32, "before");
+      await mode(true);
+      await input(source(), "my draft");
+      await call(32, "outside", "newer");
+      await pause(300);
+      if (prompt().includes("Keep Current")) await button("Keep Current");
+      await shortcut("s");
+      await wait(() => prompt().includes("disk changed"), "UNC version check without refocus");
+      expect(await read(32), "newer", "UNC external change intact");
+      expect(dirty(), true, "UNC draft protected");
+      await button("OK");
+    }
+    expect(errors.join(" / "), "", "WebView exceptions");
+    return checks + " checks " + navigator.userAgent;
+  }
+
+  addEventListener("DOMContentLoaded", () => {
+    run().then(summary => call(0, "pass", summary)).catch(error =>
+      call(0, "fail", JSON.stringify({
+        message: String(error), stack: error.stack, modal: prompt(), errors,
+        active: q(".markd-tab.active")?.title, source: source()?.value, dirty: dirty(),
+      })));
+  }, { once: true });
+})();

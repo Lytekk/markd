@@ -19,12 +19,16 @@ export type SaveOutcome =
    * not claim a failure either.
    */
   | "superseded"
+  /** The target disappeared or no longer has the bytes this edit started from. */
+  | "conflict"
+  /** Another open buffer already owns the chosen destination. */
+  | "in-use"
   /** The write was attempted and did not succeed. The document is unsaved. */
   | "failed";
 
 /** True only when the document is genuinely unsaved because a write failed. */
 export function isSaveFailure(outcome: SaveOutcome): boolean {
-  return outcome === "failed";
+  return outcome === "failed" || outcome === "conflict" || outcome === "in-use";
 }
 
 /**
@@ -53,6 +57,12 @@ export function shouldRetrySupersededActiveSave(
  * interrupted. Untitled documents get the same treatment as named ones.
  */
 export function saveOutcomeMessage(outcome: SaveOutcome, fileName: string): string | null {
+  if (outcome === "conflict") {
+    return `"${fileName}" could not be saved because the file on disk changed or was removed. Your edits are still in Markd. Use Save As to keep a separate copy, or reload to use the disk version.`;
+  }
+  if (outcome === "in-use") {
+    return `The destination is already open in another tab. Choose a different location for "${fileName}" or close the other tab first.`;
+  }
   if (!isSaveFailure(outcome)) return null;
   return `"${fileName}" could not be saved. Its contents remain unsaved.`;
 }

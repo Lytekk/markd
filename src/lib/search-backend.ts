@@ -1,5 +1,5 @@
-import type { Editor } from "@tiptap/core";
-import type { SearchOptions, SearchState } from "@/lib/search-and-replace";
+import type { Editor, EditorEvents } from "@tiptap/core";
+import { searchPluginKey, type SearchOptions } from "@/lib/search-and-replace";
 import { findTextRanges, replaceAllRanges, type TextRange } from "@/lib/text-search";
 import { revealRange } from "@/lib/textarea-metrics";
 
@@ -30,75 +30,60 @@ export interface SearchBackend {
   /** Re-run the current search against the live buffer. The panel calls this
    * one frame after apply: a mount-time apply can land inside the editor-view
    * attach window (observed live — decorations valid only after the next
-   * tick), and it also refreshes the count display, which meta transactions
-   * never re-render on their own. */
+   * tick). Refresh preserves navigation and never reactivates a cleared query. */
   refresh(): void;
   clear(): void;
   getState(): SearchViewState;
   subscribe(onChange: () => void): () => void;
 }
 
-export function editorSearchBackend(editor: Editor): SearchBackend {
-  const storage = () => editor.storage.searchAndReplace as SearchState;
-  let lastOpts: SearchOptions | null = null;
+export function editorSearchBackend(editor: Editor, recall?: SearchOptions): SearchBackend {
+  const state = () => searchPluginKey.getState(editor.state)!.search;
+  // The PM instance is shared across tabs, but each backend owns its recall.
+  let recalled: SearchOptions | null = recall ?? null;
+  const resume = (fallbackTerm: string | undefined, previous: boolean) => {
+    const seed = !recalled?.searchTerm;
+    if (seed && fallbackTerm) {
+      recalled = { searchTerm: fallbackTerm, caseSensitive: false, useRegex: false, wholeWord: false };
+    }
+    if (!recalled?.searchTerm) return;
+    const chain = editor.chain();
+    if (seed || !state().active) chain.setSearchOptions(recalled);
+    if (previous) chain.findPrevious().run();
+    else chain.findNext().run();
+  };
   return {
     apply(opts) {
-      // Each command re-runs the whole search — issue only what changed
-      // (matches the old per-option effects' cost), term last so the final
-      // run uses the complete option set.
-      if (!lastOpts || lastOpts.caseSensitive !== opts.caseSensitive) {
-        editor.commands.setCaseSensitive(opts.caseSensitive);
-      }
-      if (!lastOpts || lastOpts.useRegex !== opts.useRegex) {
-        editor.commands.setUseRegex(opts.useRegex);
-      }
-      if (!lastOpts || lastOpts.wholeWord !== opts.wholeWord) {
-        editor.commands.setWholeWord(opts.wholeWord);
-      }
-      if (!lastOpts || lastOpts.searchTerm !== opts.searchTerm) {
-        editor.commands.setSearchTerm(opts.searchTerm);
-      }
-      lastOpts = { ...opts };
+      recalled = { ...opts };
+      editor.commands.setSearchOptions(opts);
     },
     next: () => void editor.commands.nextMatch(),
     prev: () => void editor.commands.previousMatch(),
     replace: (replacement) => void editor.commands.replaceCurrentMatch(replacement),
     replaceAll: (replacement) => void editor.commands.replaceAllMatches(replacement),
-    findNext(fallbackTerm) {
-      if (!storage().searchTerm && fallbackTerm) {
-        editor.commands.setSearchTerm(fallbackTerm);
-      }
-      editor.commands.findNext();
-    },
-    findPrevious(fallbackTerm) {
-      if (!storage().searchTerm && fallbackTerm) {
-        editor.commands.setSearchTerm(fallbackTerm);
-      }
-      editor.commands.findPrevious();
-    },
+    findNext: fallbackTerm => resume(fallbackTerm, false),
+    findPrevious: fallbackTerm => resume(fallbackTerm, true),
     refresh() {
-      const term = storage().searchTerm;
-      if (term) editor.commands.setSearchTerm(term);
+      if (state().active) editor.commands.refreshSearch();
     },
     clear: () => void editor.commands.clearDecorations(),
     getState: () => ({
-      count: storage().results.length,
-      currentIndex: storage().currentIndex,
-      error: storage().regexError,
+      count: state().results.length,
+      currentIndex: state().currentIndex,
+      error: state().regexError,
     }),
     subscribe(onChange) {
-      const handler = ({ transaction }: { transaction: { docChanged: boolean } }) => {
-        if (transaction.docChanged) onChange();
+      const handler = ({ transaction }: EditorEvents["transaction"]) => {
+        if (transaction.docChanged || transaction.getMeta(searchPluginKey)) onChange();
       };
       editor.on("transaction", handler);
-      return () => {
-        editor.off("transaction", handler);
-      };
+      return () => { editor.off("transaction", handler); };
     },
   };
 }
 
 export interface TextareaBackendDeps {
+  recall?: SearchOptions;
   /** Live buffer text (App reads sourceMarkdownRef). */
   getText: () => string;
   /** Routes through handleSourceMarkdownChange so dirty/stats stay correct. */
@@ -118,7 +103,7 @@ export interface TextareaBackendDeps {
 }
 
 export function textareaSearchBackend(deps: TextareaBackendDeps): SearchBackend {
-  let opts: SearchOptions = {
+  let opts: SearchOptions = deps.recall ?? {
     searchTerm: "",
     caseSensitive: false,
     useRegex: false,
@@ -129,20 +114,29 @@ export function textareaSearchBackend(deps: TextareaBackendDeps): SearchBackend 
   let error: string | null = null;
   const listeners = new Set<() => void>();
 
-  const doReveal =
-    deps.reveal ??
-    ((ta: HTMLTextAreaElement, range: TextRange, afterEdit: boolean) => {
-      // After a replace, the textarea's value updates on the NEXT React
-      // render — defer the selection/scroll one frame (snippet-insert idiom).
-      if (afterEdit) requestAnimationFrame(() => revealRange(ta, range));
-      else revealRange(ta, range);
-    });
+  // A live query can have zero results. Clear deactivates it without
+  // forgetting its options, so only apply or F3 can bring highlights back.
+  let active = false;
+  let searchedText: string | null = null;
+  let revealVersion = 0;
+  const doReveal = deps.reveal ?? revealRange;
+  const reveal = () => {
+    const version = ++revealVersion;
+    const range = results[currentIndex];
+    const ta = deps.getTextarea();
+    if (!range || !ta) return;
+    const text = searchedText;
+    // SourceEditor may commit the controlled value after paint. A delayed
+    // selection belongs only to this buffer, textarea and navigation command.
+    let tries = 0;
+    const attempt = () => {
+      if (version !== revealVersion || ta !== deps.getTextarea()) return;
+      if (ta.value === text && deps.getText() === text) doReveal(ta, range, false);
+      else if (++tries <= 10) requestAnimationFrame(attempt);
+    };
+    attempt();
+  };
 
-  // The buffer can change while the panel is CLOSED (F3 keeps highlights
-  // live, PM-decoration parity) — bind the recompute listener to the
-  // results' lifetime, not the panel's subscribe(): attached while matches
-  // exist, dropped when they clear (no idle listener; a swapped textarea
-  // node re-binds on the next notify).
   let boundTa: HTMLTextAreaElement | null = null;
   const onInput = () => {
     recompute(boundTa?.value ?? deps.getText(), false);
@@ -154,7 +148,7 @@ export function textareaSearchBackend(deps: TextareaBackendDeps): SearchBackend 
     notify(true);
   };
   const syncInputBinding = () => {
-    const want = deps.listenToInput !== false && results.length > 0 ? deps.getTextarea() : null;
+    const want = deps.listenToInput !== false && active ? deps.getTextarea() : null;
     if (boundTa === want) return;
     boundTa?.removeEventListener("input", onInput);
     boundTa = want;
@@ -172,115 +166,90 @@ export function textareaSearchBackend(deps: TextareaBackendDeps): SearchBackend 
     if (deferResults) queueMicrotask(publish);
     else publish();
   };
-  const reveal = (afterEdit = false) => {
-    const r = results[currentIndex];
-    const ta = deps.getTextarea();
-    if (r && ta) doReveal(ta, r, afterEdit);
-  };
-  const recompute = (text: string, resetIndex: boolean) => {
+  const recompute = (text: string, resetIndex = false) => {
+    if (resetIndex || searchedText !== text) revealVersion++;
+    searchedText = text;
     const found = findTextRanges(text, opts);
     results = found.results;
     error = found.error;
-    if (resetIndex || currentIndex >= results.length) {
-      currentIndex = results.length ? 0 : -1;
+    currentIndex = results.length
+      ? resetIndex ? 0 : Math.max(0, Math.min(currentIndex, results.length - 1))
+      : -1;
+  };
+
+  const navigate = (direction: number, resume = false, fallbackTerm?: string) => {
+    if (resume && !opts.searchTerm && fallbackTerm) {
+      opts = { ...opts, searchTerm: fallbackTerm };
+      searchedText = null;
     }
+    if (resume && opts.searchTerm) active = true;
+    if (!active) return;
+    const text = deps.getText();
+    if (searchedText !== text) recompute(text);
+    if (results.length) {
+      currentIndex = (currentIndex + direction + results.length) % results.length;
+      reveal();
+    }
+    notify();
+  };
+
+  const replace = (replacement: string, all: boolean) => {
+    if (!active) return;
+    const text = deps.getText();
+    // Reload, undo and even an edit affecting just a regex lookaround can
+    // invalidate positions before the next React effect. Match the very
+    // string we splice, including when the previous search had no results.
+    recompute(text);
+    const current = results[currentIndex];
+    if (!current) {
+      notify();
+      return;
+    }
+    const next = replaceAllRanges(text, all ? results : [current], replacement);
+    if (next !== text) {
+      deps.setText(next);
+      // The controlled ref can lag, or a synchronous callback may have
+      // already superseded this edit with another buffer.
+      if (!active) return;
+      const live = deps.getText();
+      recompute(live === text ? next : live);
+    }
+    if (!all) reveal();
+    notify();
   };
 
   return {
     apply(next) {
       opts = { ...next };
+      active = !!opts.searchTerm;
       recompute(deps.getText(), true);
       reveal();
       notify();
     },
-    next() {
-      if (!results.length) return;
-      currentIndex = (currentIndex + 1) % results.length;
-      reveal();
-      notify();
-    },
-    prev() {
-      if (!results.length) return;
-      currentIndex = (currentIndex - 1 + results.length) % results.length;
-      reveal();
-      notify();
-    },
-    replace(replacement) {
-      const r = results[currentIndex];
-      if (!r) return;
-      const text = deps.getText();
-      const nextText = text.slice(0, r.start) + replacement + text.slice(r.end);
-      deps.setText(nextText);
-      // Recompute from nextText, not getText(): the ref the getter reads lags
-      // until React re-renders.
-      const oldIndex = currentIndex;
-      recompute(nextText, false);
-      currentIndex = results.length ? Math.min(oldIndex, results.length - 1) : -1;
-      // Reveal only after the CONTROLLED textarea actually carries nextText —
-      // SourceEditor syncs its value in a passive effect, which React 18 runs
-      // AFTER paint, i.e. after a single rAF (adversarial-review catch: one
-      // rAF selected/scrolled against the pre-replace text). Bounded retry,
-      // content-checked — not a blind timer.
-      const target = results[currentIndex];
-      if (target) {
-        let tries = 0;
-        const attempt = () => {
-          const ta = deps.getTextarea();
-          if (!ta) return;
-          if (ta.value === nextText || tries >= 10) {
-            doReveal(ta, target, false);
-            return;
-          }
-          tries += 1;
-          requestAnimationFrame(attempt);
-        };
-        requestAnimationFrame(attempt);
-      }
-      notify();
-    },
-    replaceAll(replacement) {
-      if (!results.length) return;
-      deps.setText(replaceAllRanges(deps.getText(), results, replacement));
-      results = [];
-      currentIndex = -1;
-      notify();
-    },
-    findNext(fallbackTerm) {
-      if (!opts.searchTerm && fallbackTerm) opts = { ...opts, searchTerm: fallbackTerm };
-      if (!results.length && opts.searchTerm) recompute(deps.getText(), true);
-      if (!results.length) return;
-      // PM findNext parity: a dry re-run is followed by the advance.
-      currentIndex = (currentIndex + 1) % results.length;
-      reveal();
-      notify();
-    },
-    findPrevious(fallbackTerm) {
-      if (!opts.searchTerm && fallbackTerm) opts = { ...opts, searchTerm: fallbackTerm };
-      if (!results.length && opts.searchTerm) recompute(deps.getText(), true);
-      if (!results.length) return;
-      currentIndex = (currentIndex - 1 + results.length) % results.length;
-      reveal();
-      notify();
-    },
+    next: () => navigate(1),
+    prev: () => navigate(-1),
+    replace: replacement => replace(replacement, false),
+    replaceAll: replacement => replace(replacement, true),
+    findNext: fallbackTerm => navigate(1, true, fallbackTerm),
+    findPrevious: fallbackTerm => navigate(-1, true, fallbackTerm),
     refresh() {
-      recompute(deps.getText(), false);
+      if (!active) return;
+      recompute(deps.getText());
       notify();
     },
     clear() {
-      // Keep opts.searchTerm — F3 after closing the panel resumes with it
-      // (clearDecorations parity).
+      active = false;
+      searchedText = null;
+      revealVersion++;
       results = [];
       currentIndex = -1;
+      error = null;
       notify();
     },
     getState: () => ({ count: results.length, currentIndex, error }),
     subscribe(onChange) {
-      // Buffer-change recompute is handled by the results-lifetime input
-      // binding above; subscribers only need change notifications.
       listeners.add(onChange);
-      return () => {
-        listeners.delete(onChange);
-      };
+      return () => { listeners.delete(onChange); };
     },
   };
 }

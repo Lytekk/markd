@@ -1,6 +1,6 @@
 import type { Editor } from "@tiptap/core";
-import { splitFrontmatter } from "./frontmatter";
-import { lineStartOffsets, textOffsetTops } from "./textarea-metrics";
+import { sourceBlocks } from "./source-preservation";
+import { textOffsetTops } from "./textarea-metrics";
 
 export interface BlockAnchor { index: number; fraction: number }
 export interface ModeScrollAnchor extends BlockAnchor { edge?: "start" | "end" }
@@ -23,13 +23,7 @@ export function anchorTop(boundaries: number[], anchor: BlockAnchor): number {
  * Top-level tokens correspond to rendered blocks; nested list/quote tokens
  * must not shift the following blocks. Frontmatter is source-only. */
 export function sourceBlockOffsets(editor: Editor, markdown: string): number[] {
-  const { body } = splitFrontmatter(markdown);
-  const prefix = markdown.length - body.length;
-  const lines = lineStartOffsets(body);
-  const tokens: { level: number; nesting: number; map: [number, number] | null }[] =
-    editor.storage.markdown.parser.md.parse(body, {});
-  return tokens.filter(token => token.level === 0 && token.nesting !== -1 && token.map)
-    .map(token => prefix + (lines[token.map![0]] ?? body.length));
+  return sourceBlocks(editor, markdown).map((span) => span.start);
 }
 
 function boundaries(editor: Editor, source: boolean, offsets: number[], scroller: HTMLElement): number[] {

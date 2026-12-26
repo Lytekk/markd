@@ -99,24 +99,6 @@ export function computeMarkdownTokenTextStats(tokens: MarkdownStatsToken[]): Tex
       // parser inserts an empty textblock that `textBetween` separates.
       if (!next || next.type !== "paragraph_open") blocks.push("");
     }
-    // tiptap-markdown marks an entire bullet list as a task list when any item
-    // is a task. If the first direct item is regular, ProseMirror repairs the
-    // incompatible taskList -> listItem structure by inserting one empty task
-    // paragraph before splitting the regular/task runs. Account for that real
-    // rendered textblock so Source and rendered character counts stay exact.
-    if (
-      token.type === "bullet_list_open" &&
-      token.attrs?.some(([name, value]) => name === "class" && value.includes("contains-task-list"))
-    ) {
-      const listLevel = token.level ?? 0;
-      const firstItem = tokens
-        .slice(index + 1)
-        .find((candidate) => candidate.type === "list_item_open" && candidate.level === listLevel + 1);
-      const firstItemIsTask = firstItem?.attrs?.some(
-        ([name, value]) => name === "class" && value.includes("task-list-item"),
-      );
-      if (firstItem && !firstItemIsTask) blocks.push("");
-    }
     if (token.type === "inline") {
       blocks.push(visibleInlineText(token.children ?? []));
     } else if (token.type === "fence" || token.type === "code_block") {

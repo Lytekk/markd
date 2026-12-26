@@ -564,3 +564,40 @@ describe("useFileTabs — clean-skip snapshots store savedContent, not stale ope
     expect(captured.getTabsSnapshot().find((t) => t.id === openedTab.id)!.isHydrated).toBe(true);
   });
 });
+
+describe("single ownership of save destinations", () => {
+  beforeEach(() => localStorage.clear());
+
+  it("coalesces old duplicate Windows owners and keeps the selected tab's identity", () => {
+    localStorage.setItem("markd-tabs", JSON.stringify({
+      tabs: [
+        { id: "one", filePath: "C:\\notes\\A.md", fileName: "A.md" },
+        { id: "two", filePath: "\\\\?\\C:\\NOTES\\a.md", fileName: "a.md", scrollTop: 123 },
+      ],
+      activeTabId: "two",
+    }));
+    const { result } = renderHook(() => useFileTabs());
+    expect(result.current.tabs).toHaveLength(1);
+    expect(result.current.activeTab).toMatchObject({ id: "two", scrollTop: 123, isHydrated: false });
+  });
+
+  it("rejects late saves, adoptions and renames onto a different tab's path", () => {
+    const { result } = renderHook(() => useFileTabs());
+    act(() => {
+      result.current.openInTab("a.md", "C:\\notes\\a.md", "alpha");
+      result.current.openInTab("b.md", "C:\\notes\\b.md", "bravo");
+      result.current.markTabDirty();
+    });
+    const id = result.current.activeTabId;
+    const target = "c:/NOTES/A.md";
+    act(() => {
+      expect(result.current.markTabSaved(id, { filePath: target, savedContent: "bravo!" })).toBe(false);
+      expect(result.current.adoptSaveAs(id, "C:\\notes\\b.md", target, "a.md", "bravo!")).toBe(false);
+      result.current.updateTabPath(id, target, "a.md");
+    });
+    expect(result.current.activeTab).toMatchObject({
+      filePath: "C:\\notes\\b.md", savedContent: "bravo", isDirty: true,
+    });
+    expect(result.current.tabs[0]?.savedContent).toBe("alpha");
+  });
+});

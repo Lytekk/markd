@@ -1,24 +1,31 @@
 import type { Editor } from "@tiptap/core";
 import { EditorState, Selection, TextSelection } from "@tiptap/pm/state";
-import { splitFrontmatter, joinFrontmatter } from "./frontmatter";
+import { splitFrontmatter } from "./frontmatter";
+import { preserveSource } from "./source-preservation";
 import { parseSavedDoc } from "./dirty-check";
 import type { EditSnapshot } from "./edit-history";
 
 // Private-use sentinels are parsed as text (also inside code fences). They are
 // used only in isolated documents, never inserted into the user's live buffer.
-const START = "\ue000markdStart\ue001";
-const END = "\ue000markdEnd\ue001";
+function markers(source: string, visible: string) {
+  let id = 0;
+  let prefix: string;
+  do {
+    prefix = "\ue000markd" + id++ + "-";
+  } while (source.includes(prefix) || visible.includes(prefix));
+  return { start: prefix + "start\ue001", end: prefix + "end\ue001" };
+}
 
 export function sourceSelectionForSnapshot(editor: Editor, snapshot: EditSnapshot): void {
   if (snapshot.sourceSelectionMapped || !snapshot.rendered) return;
   const state = snapshot.rendered;
   const { from, to } = state.selection;
-  const { frontmatter } = splitFrontmatter(snapshot.text);
   if (!state.doc.resolve(from).parent.inlineContent || !state.doc.resolve(to).parent.inlineContent) {
     snapshot.start = 0; snapshot.end = snapshot.text.length;
   } else {
+    const { start: START, end: END } = markers(snapshot.text, state.doc.textContent);
     const marked = state.tr.insertText(END, to).insertText(START, from).doc;
-    const md = joinFrontmatter(frontmatter, editor.storage.markdown.serializer.serialize(marked));
+    const md = preserveSource(editor, { text: snapshot.text, doc: state.doc }, marked);
     const start = md.indexOf(START);
     const end = md.indexOf(END) - START.length;
     snapshot.start = Math.max(0, Math.min(snapshot.text.length, start));
@@ -42,6 +49,7 @@ export function renderedStateForSnapshot(editor: Editor, snapshot: EditSnapshot)
   if (!doc) throw new Error("Unable to parse the current Markdown buffer");
   const start = Math.max(0, snapshot.start - prefix);
   const end = Math.max(start, snapshot.end - prefix);
+  const { start: START, end: END } = markers(body, doc.textContent);
   const markedBody = body.slice(0, start) + START + body.slice(start, end) + END + body.slice(end);
   const marked = parseSavedDoc(editor, markedBody);
   let selection: Selection = Selection.atStart(doc);

@@ -21,7 +21,7 @@ describe("saveBackgroundTab", () => {
     await expect(saveBackgroundTab(dirtyNamedTab, { saveToFile, saveFileAs })).resolves.toEqual({
       outcome: "failed",
     });
-    expect(saveToFile).toHaveBeenCalledWith("/tmp/named.md", "edited");
+    expect(saveToFile).toHaveBeenCalledWith("/tmp/named.md", "edited", { kind: "existing", content: "saved" });
     expect(saveFileAs).not.toHaveBeenCalled();
   });
 
@@ -38,7 +38,7 @@ describe("saveBackgroundTab", () => {
         savedContent: "edited",
       },
     });
-    expect(saveFileAs).toHaveBeenCalledWith("edited", "Untitled");
+    expect(saveFileAs).toHaveBeenCalledWith("edited", "Untitled", expect.objectContaining({ isCurrent: expect.any(Function) }));
     expect(saveToFile).not.toHaveBeenCalled();
   });
 

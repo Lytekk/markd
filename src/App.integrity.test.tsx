@@ -1,0 +1,898 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { EventCallback } from "@tauri-apps/api/event";
+import type { Editor } from "@tiptap/core";
+import type { DiskVersion } from "@/lib/file-system";
+import { App } from "./App";
+
+// Exercise the actual app, tab hooks, dialogs, search, history and Markdown
+// adapters. Only the native transport and browser layout are simulated here.
+const A = "C:\\fixtures\\a.md";
+const B = "C:\\fixtures\\b.md";
+const C = "C:\\fixtures\\c.md";
+const disk = new Map<string, string>();
+const writes: { path: string; content: string; expected: DiskVersion }[] = [];
+let picker: string | null;
+let beforeRead: ((path: string) => Promise<void> | undefined) | undefined;
+let onOpenFile: EventCallback<string> | undefined;
+let afterWrite: (() => Promise<void>) | undefined;
+let beforeWrite: (() => Promise<void>) | undefined;
+let beforePicker: (() => Promise<void>) | undefined;
+let opened: string;
+let ready: boolean;
+let launch: { name: string; path: string; content: string } | null;
+const reads: string[] = [];
+
+function pending() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => { release = resolve; });
+  return { release, promise };
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  disk.clear();
+  writes.length = 0;
+  beforeRead = undefined;
+  onOpenFile = undefined;
+  beforeWrite = afterWrite = beforePicker = undefined;
+  const callbacks: EventCallback<string>[] = [];
+  picker = null;
+  ready = false;
+  launch = null;
+  reads.length = 0;
+  opened = A;
+  // jsdom has no layout. PM scrolls to the restored selection on tab changes.
+  const rect = new DOMRect();
+  Range.prototype.getClientRects = () => [rect] as unknown as DOMRectList;
+  Range.prototype.getBoundingClientRect = () => rect;
+  Element.prototype.scrollIntoView = () => {};
+  Element.prototype.scrollTo = () => {};
+  vi.stubGlobal("scrollBy", () => {});
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
+  vi.stubGlobal("__TAURI_EVENT_PLUGIN_INTERNALS__", { unregisterListener() {} });
+  vi.stubGlobal("__TAURI_INTERNALS__", {
+    metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
+    transformCallback: (fn: EventCallback<string>) => callbacks.push(fn),
+    unregisterCallback() {},
+    convertFileSrc: () => "data:,",
+    async invoke(cmd: string, args: (typeof writes)[number] | { event: string; handler: number }) {
+      if (args && "event" in args) {
+        if (cmd === "plugin:event|listen" && args.event === "open-file-in-tab") {
+          onOpenFile = callbacks[args.handler - 1];
+        }
+        return args.handler;
+      }
+      switch (cmd) {
+        case "plugin:window|inner_size": return { width: 1280, height: 800 };
+        case "plugin:window|scale_factor": return 1;
+        case "plugin:dialog|open": return opened;
+        case "plugin:dialog|save":
+          await beforePicker?.();
+          return picker;
+        case "get_opened_file": return launch;
+        case "take_pending_opens": ready = true; return [];
+        case "watch_file": reads.push("watch " + args.path); return;
+        case "read_file":
+          reads.push(args.path);
+          if (beforeRead) await beforeRead(args.path);
+          if (!disk.has(args.path)) throw new Error("missing");
+          return disk.get(args.path);
+        case "path_exists": return disk.has(args.path);
+        case "save_target":
+          return { path: args.path, expected: disk.has(args.path)
+            ? { kind: "existing", content: disk.get(args.path) } : { kind: "missing" } };
+        case "write_file": {
+          writes.push(args);
+          await beforeWrite?.();
+          const { path, content, expected } = args;
+          if (expected.kind === "existing" ? disk.get(path) !== expected.content : disk.has(path)) {
+            throw new Error("MARKD_DISK_CONFLICT");
+          }
+          disk.set(path, content);
+          if (afterWrite) await afterWrite();
+          return;
+        }
+        default: return null;
+      }
+    },
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+async function key(key: string, shiftKey = false) {
+  await act(async () => { fireEvent.keyDown(source() ?? window, { key, ctrlKey: true, shiftKey }); });
+}
+
+const tabs = () => Array.from(document.querySelectorAll<HTMLElement>(".markd-tab"));
+const source = () => document.querySelector<HTMLTextAreaElement>(".markd-source-textarea")!;
+const active = () => document.querySelector<HTMLElement>(".markd-tab.active")!;
+const editor = () => (document.querySelector("#write") as HTMLElement & { editor: Editor }).editor;
+const type = (value: string) => fireEvent.change(source(), { target: { value } });
+
+async function open(path: string) {
+  opened = path;
+  await key("o");
+  await waitFor(() => expect(active().title).toBe(path));
+}
+
+async function start(markdown: string) {
+  disk.set(A, markdown);
+  render(<App />);
+  await waitFor(() => expect(ready).toBe(true));
+  await open(A);
+  await key("/");
+  expect(source().value).toBe(markdown.replace(/\r\n?/g, "\n"));
+}
+
+async function click(label: string) {
+  const button = await screen.findByRole("button", { name: label });
+  await act(async () => { fireEvent.click(button); });
+}
+
+describe("document ownership through the application", () => {
+  it("restores a deliberately emptied neighbor, including undo, then saves and reopens zero bytes", async () => {
+    await start("original");
+    type("");
+    disk.set(B, "second");
+    await open(B);
+    await key("w");
+    expect(active().title).toBe(A);
+    expect(active()).toHaveClass("dirty");
+    expect(source().value).toBe("");
+    await key("z");
+    expect(source().value).toBe("original");
+    type("");
+    await key("s");
+    expect(disk.get(A)).toBe("");
+    await key("w");
+    await open(A);
+    expect(source().value).toBe("");
+    expect(active()).not.toHaveClass("dirty");
+  });
+
+  it("blocks Save All against changed disk contents and keeps both the original and the edit", async () => {
+    await start("original");
+    type("original!");
+    disk.set(B, "second");
+    await open(B);
+    disk.set(A, "outside");
+    await key("w", true);
+    await click("Save All");
+    expect(await screen.findByText(/file on disk changed/)).toBeInTheDocument();
+    expect(disk.get(A)).toBe("outside");
+    expect(tabs()).toHaveLength(2);
+    expect(tabs()[0]).toHaveClass("dirty");
+    await click("OK");
+    fireEvent.click(tabs()[0]!);
+    expect(source().value).toBe("original!");
+  });
+
+  it("refuses Save As to an open dirty tab, including a Windows alias, before any write", async () => {
+    await start("base");
+    type("A changes");
+    disk.set(B, "bee");
+    await open(B);
+    type("B changes");
+    picker = "\\\\?\\C:\\FIXTURES\\A.md";
+    await key("s", true);
+    expect(await screen.findByText(/already open in another tab/)).toBeInTheDocument();
+    expect(writes).toHaveLength(0);
+    expect(disk.get(A)).toBe("base");
+    expect(disk.get(B)).toBe("bee");
+    expect(tabs().map((t) => t.title)).toEqual([A, B]);
+    expect(tabs().every((tab) => tab.classList.contains("dirty"))).toBe(true);
+    expect(source().value).toBe("B changes");
+    await click("OK");
+  });
+
+  it("cancels a stale picker, then creates a fresh destination and reopens the chosen bytes", async () => {
+    await start("base");
+    type("first");
+    picker = C;
+    const gate = pending();
+    beforePicker = () => gate.promise;
+    await key("s", true);
+    type("latest");
+    await act(async () => gate.release());
+    expect(writes).toHaveLength(0);
+    expect(active().title).toBe(A);
+    await click("OK");
+    await key("s", true);
+    expect(writes).toEqual([{ path: C, expected: { kind: "missing" }, content: "latest" }]);
+    expect(active().title).toBe(C);
+    expect(disk.get(A)).toBe("base");
+    await key("w");
+    await open(C);
+    expect(source().value).toBe("latest");
+  });
+
+  it("protects a newer disk version on clean Ctrl+S and on a racing dirty save", async () => {
+    await start("original");
+    disk.set(A, "newer");
+    await key("s");
+    expect(writes).toHaveLength(0);
+    type("local");
+    await key("s");
+    expect(await screen.findByText(/file on disk changed/)).toBeInTheDocument();
+    expect(disk.get(A)).toBe("newer");
+    expect(active()).toHaveClass("dirty");
+    await click("OK");
+    picker = A;
+    await key("s", true);
+    expect(await screen.findByText(/file on disk changed/)).toBeInTheDocument();
+    expect(disk.get(A)).toBe("newer");
+    await click("OK");
+  });
+
+  it("rechecks the exact Save As version after overwrite consent", async () => {
+    await start("base");
+    type("local");
+    disk.set(C, "replace me");
+    picker = C;
+    await key("s", true);
+    expect(await screen.findByText("Replace Existing File?")).toBeInTheDocument();
+    disk.set(C, "later");
+    await click("Replace");
+    expect(await screen.findByText(/file on disk changed/)).toBeInTheDocument();
+    expect(active().title).toBe(A);
+    expect(disk.get(C)).toBe("later");
+    await click("OK");
+  });
+
+  it("orders two Ctrl+S operations, including an edit during the earlier write, through reopen", async () => {
+    await start("v0");
+    const gate = pending();
+    beforeWrite = () => gate.promise;
+    type("v1");
+    await key("s");
+    type("v2");
+    await key("s");
+    expect(writes).toHaveLength(1);
+    await act(async () => gate.release());
+    expect(writes.map(w => [w.expected, w.content])).toEqual([
+      [{ kind: "existing", content: "v0" }, "v1"],
+      [{ kind: "existing", content: "v1" }, "v2"],
+    ]);
+    expect(active()).not.toHaveClass("dirty");
+    await key("w");
+    await open(A);
+    expect(source().value).toBe("v2");
+  });
+
+  it("keeps an inactive writer's new disk baseline without marking a subsequent edit clean", async () => {
+    await start("v0");
+    const gate = pending();
+    beforeWrite = () => gate.promise;
+    type("v1");
+    await key("s");
+    type("v2");
+    disk.set(B, "second");
+    await open(B);
+    await act(async () => gate.release());
+    expect(disk.get(A)).toBe("v1");
+    expect(active().title).toBe(B);
+    expect(tabs()[0]).toHaveClass("dirty");
+    await key("w", true);
+    await click("Save All");
+    expect(disk.get(A)).toBe("v2");
+    expect(disk.get(B)).toBe("second");
+    await open(A);
+    expect(source().value).toBe("v2");
+    expect(active()).not.toHaveClass("dirty");
+  });
+
+  it("resolves source replacements against the current text after a reload", async () => {
+    await start("cat");
+    await key("h");
+    fireEvent.change(screen.getByPlaceholderText("Find..."), { target: { value: "cat" } });
+    fireEvent.change(screen.getByPlaceholderText("Replace..."), { target: { value: "X" } });
+    disk.set(A, "dog cat");
+    await key("r");
+    expect(source().value).toBe("dog cat");
+    fireEvent.click(screen.getByTitle("Replace All"));
+    await key("s");
+    expect(disk.get(A)).toBe("dog X");
+    await key("w");
+    await open(A);
+    expect(source().value).toBe("dog X");
+  });
+
+  it("restores the deliberately empty rendered buffer too", async () => {
+    await start("original");
+    await key("/");
+    act(() => { editor().chain().selectAll().deleteSelection().run(); });
+    disk.set(B, "second");
+    await open(B);
+    await key("w");
+    expect(editor().state.doc.textContent).toBe("");
+    expect(active()).toHaveClass("dirty");
+    await key("s");
+    expect(disk.get(A)).toBe("");
+  });
+});
+
+// Hold just one read. A later watcher read of the same path must still run.
+function holdRead(path: string) {
+  const gate = pending();
+  beforeRead = target => {
+    if (target !== path) return;
+    beforeRead = undefined;
+    return gate.promise;
+  };
+  return gate;
+}
+
+async function advance(ms: number) {
+  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+}
+
+describe("overlapping document operations", () => {
+  it("adopts a published Save As destination without cleaning a later edit or autosaving over the original", async () => {
+    await start("original");
+    type("draft-1");
+    picker = C;
+    const ack = pending();
+    afterWrite = () => ack.promise;
+    await key("s", true);
+    expect(disk.get(C)).toBe("draft-1");
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    type("draft-2");
+    await act(async () => ack.release());
+    expect.soft(active().title).toBe(C);
+    expect(active()).toHaveClass("dirty");
+    expect(source().value).toBe("draft-2");
+    expect(disk.get(C)).toBe("draft-1");
+    await advance(31_000);
+    expect(disk.get(A)).toBe("original");
+    expect(writes.every(write => write.path === C)).toBe(true);
+    expect(disk.get(C)).toBe("draft-2");
+  });
+
+  it.each([["w", "Don't Save"], ["r", "Discard and Reload"]])(
+    "suspends autosave while Ctrl+%s awaits %s", async (shortcut, choice) => {
+      await start("original");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      type("discard me");
+      await advance(29_000);
+      await key(shortcut);
+      expect(screen.getByRole("button", { name: choice })).toBeInTheDocument();
+      expect(writes).toHaveLength(0);
+      await advance(2_000);
+      vi.useRealTimers();
+      await click(choice);
+      expect(disk.get(A)).toBe("original");
+      expect(writes).toHaveLength(0);
+      if (shortcut === "w") expect(tabs().some(tab => tab.title === A)).toBe(false);
+      else expect(source().value).toBe("original");
+    },
+  );
+
+  it.each(["Ctrl+S", "autosave"])("protects undo across close before %s is acknowledged", async mode => {
+    await start("v0");
+    const ack = pending();
+    afterWrite = () => ack.promise;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    type("v1");
+    if (mode === "autosave") await advance(30_000);
+    else await key("s");
+    vi.useRealTimers();
+    expect(disk.get(A)).toBe("v1");
+    await key("z");
+    expect(source().value).toBe("v0");
+    await key("w");
+    await act(async () => ack.release());
+
+    // A blocked close or a fresh confirmation is safe while the undo is
+    // visibly dirty. A completed close or clean tab requires v0 on disk.
+    if (active()?.title === A) {
+      expect(source().value).toBe("v0");
+      if (disk.get(A) !== "v0") expect(active()).toHaveClass("dirty");
+    } else {
+      expect(disk.get(A)).toBe("v0");
+      await open(A);
+      expect(source().value).toBe("v0");
+    }
+  });
+
+  it("preserves edits made before startup hydration across a tab round trip", async () => {
+    disk.set(A, "on disk");
+    localStorage.setItem("markd-tabs", JSON.stringify({
+      activeTabId: "a", tabs: [{ id: "a", fileName: "a.md", filePath: A }],
+    }));
+    const read = holdRead(A);
+    render(<App />);
+    await waitFor(() => expect(beforeRead).toBeUndefined());
+    await key("/");
+    type("early edit");
+    expect(source().value).toBe("early edit");
+    await act(async () => read.release());
+    expect(active().title).toBe("Untitled");
+    await key("s"); // cancelled picker must leave both owners intact
+    expect(writes).toHaveLength(0);
+    await key("n");
+    const restored = tabs().find(tab => tab.title === A)!;
+    await act(async () => { fireEvent.click(restored); });
+    await waitFor(() => expect(source().value).toBe("on disk"));
+    expect(active()).not.toHaveClass("dirty");
+    const edited = tabs().find(tab => tab.classList.contains("dirty"));
+    if (!edited) throw new Error("Startup discarded the dirty tab");
+    await act(async () => { fireEvent.click(edited); });
+    await waitFor(() => expect(source().value).toBe("early edit"));
+    expect(active()).toHaveClass("dirty");
+    picker = C;
+    await key("s");
+    expect(disk.get(C)).toBe("early edit\n");
+    await key("w");
+    await open(C);
+    expect(source().value).toBe("early edit\n");
+    expect(disk.get(A)).toBe("on disk");
+  });
+
+  it("rechecks the owner of a delayed second-instance open after Save As", async () => {
+    await start("original");
+    type("first");
+    disk.set(C, "old");
+    const read = holdRead(C);
+    await act(async () => { onOpenFile?.({ event: "open-file-in-tab", id: 1, payload: C }); });
+    await waitFor(() => expect(beforeRead).toBeUndefined());
+    picker = C;
+    await key("s", true);
+    await click("Replace");
+    await waitFor(() => expect(active().title).toBe(C));
+    type("latest");
+    expect(active()).toHaveClass("dirty");
+    await act(async () => read.release());
+    expect(tabs().map(tab => tab.title)).toEqual([C]);
+    expect(source().value).toBe("latest");
+    expect(active()).toHaveClass("dirty");
+    expect(disk.get(C)).toBe("first");
+    expect(disk.get(A)).toBe("original");
+  });
+
+  it("does not retry a superseded Ctrl+S against a new edit after Discard and Reload", async () => {
+    await start("v0");
+    const gate = pending();
+    beforeWrite = () => gate.promise;
+    type("v1");
+    await key("s");
+    expect(writes).toHaveLength(1);
+    await key("r");
+    await click("Discard and Reload");
+    await waitFor(() => expect(source().value).toBe("v0"));
+    type("new unsaved edit");
+    await act(async () => gate.release());
+    expect(disk.get(A)).toBe("v1");
+    expect(writes.map(write => write.content)).toEqual(["v1"]);
+    expect(source().value).toBe("new unsaved edit");
+    expect(active()).toHaveClass("dirty");
+  });
+});
+
+describe("saved Markdown at the editor boundary", () => {
+  it.each([
+    '[link](https://example.com "hover")',
+    '[link][id]\n\n[id]: https://example.com "hover"',
+    '<!-- keep me -->',
+    '* [X] [link][id] $x$ ![img](picture.png "title")\n\n[id]: /path "hint"',
+    '\\[note]: keep\n\n~~~md\n```\n[id]: text\n~~~',
+  ])("preserves %s through toggle, tail edit, save, close and reopen", async (prefix) => {
+    const raw = prefix + "\n\ntail";
+    await start(raw);
+    await key("/");
+    const end = editor().state.doc.content.size - 1;
+    act(() => { editor().commands.setTextSelection(end); });
+    await key("/");
+    expect(source().value).toBe(raw);
+    expect(source().selectionStart).toBe(raw.length);
+    await key("/");
+    act(() => {
+      editor().commands.setTextSelection(end);
+      editor().commands.insertContent("!");
+    });
+    const edited = editor().state.doc.toJSON();
+    await key("/");
+    expect(source().value).toBe(raw + "!");
+    await key("s");
+    expect(disk.get(A)).toBe(raw + "!");
+    await key("w");
+    await open(A);
+    expect(source().value).toBe(raw + "!");
+    await key("/");
+    expect(editor().state.doc.toJSON()).toEqual(edited);
+  });
+
+  it("compares source spelling even when successive rich edits cancel out", async () => {
+    await start("**bold**\r\n\r\ntail\r\n");
+    type("__bold__\n\ntail\n");
+    await key("/");
+    const end = editor().state.doc.content.size - 1;
+    act(() => { editor().view.dispatch(editor().state.tr.insertText("!", end)); });
+    act(() => { editor().view.dispatch(editor().state.tr.delete(end, end + 1)); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 310)); });
+    expect(active()).toHaveClass("dirty");
+    disk.set(B, "second");
+    await open(B);
+    await key("w");
+    await key("s");
+    expect(disk.get(A)).toBe("__bold__\r\n\r\ntail\r\n");
+  });
+
+  it("uses the same source-preserving bytes for Save All while this tab is inactive", async () => {
+    const raw = '[link][id]\n\n[id]: https://example.com "hover"\n\ntail';
+    await start(raw);
+    await key("/");
+    act(() => {
+      const ed = editor();
+      ed.view.dispatch(ed.state.tr.insertText("!", ed.state.doc.content.size - 1));
+    });
+    disk.set(B, "second");
+    await open(B);
+    await key("w", true);
+    // Let the departing editor’s pending revert-check deadline pass while
+    // confirmation is open. It must not invalidate the active revision.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 310)); });
+    await click("Save All");
+    expect(disk.get(A)).toBe(raw + "!");
+    await open(A);
+    await key("/");
+    expect(source().value).toBe(raw + "!");
+  });
+});
+
+describe("save and search across tab transitions", () => {
+  it.each(["changed", "deleted"])("does not let a timer overwrite a %s file", async change => {
+    await start("v0");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    type("local");
+    if (change === "changed") disk.set(A, "v1");
+    else disk.delete(A);
+    await advance(60_000);
+    expect(writes).toEqual([{ path: A, content: "local", expected: { kind: "existing", content: "v0" } }]);
+    expect(disk.get(A)).toBe(change === "changed" ? "v1" : undefined);
+    expect(source().value).toBe("local");
+    expect(active()).toHaveClass("dirty");
+  });
+
+  it("does not accept an external change by selecting the original in Save As", async () => {
+    await start("v0");
+    type("my changes");
+    disk.set(A, "v1");
+    picker = A;
+    await key("s", true);
+    expect(await screen.findByText(/file on disk changed/)).toBeInTheDocument();
+    expect(disk.get(A)).toBe("v1");
+    expect(active()).toHaveClass("dirty");
+    await click("OK");
+  });
+
+  it("keeps the correct target and revision when Save As finishes after a switch", async () => {
+    await start("original");
+    type("first edit");
+    picker = C;
+    const ack = pending();
+    afterWrite = () => ack.promise;
+    await key("s", true);
+    type("second edit");
+    disk.set(B, "second tab");
+    await open(B);
+    await act(async () => ack.release());
+    expect(active().title).toBe(B);
+    expect(source().value).toBe("second tab");
+    expect(tabs()[0]?.title).toBe(C);
+    expect(tabs()[0]).toHaveClass("dirty");
+    await key("w");
+    expect(source().value).toBe("second edit");
+    await key("s");
+    expect(disk.get(A)).toBe("original");
+    expect(disk.get(C)).toBe("second edit");
+    expect(active()).not.toHaveClass("dirty");
+  });
+
+  it("never writes a stale later tab from a Save All paused on an earlier tab", async () => {
+    await start("a");
+    type("a1");
+    disk.set(B, "b");
+    await open(B);
+    type("b1");
+    disk.set(C, "c");
+    await open(C);
+    const gate = pending();
+    beforeWrite = () => gate.promise;
+    await key("w", true);
+    await click("Save All");
+    expect(writes.map(w => w.path)).toEqual([A]);
+    await act(async () => { fireEvent.click(tabs()[1]!); });
+    type("b2");
+    await act(async () => { fireEvent.click(tabs()[2]!); });
+    await act(async () => gate.release());
+    expect(disk.get(A)).toBe("a1");
+    expect(disk.get(B)).toBe("b");
+    expect(tabs()[1]).toHaveClass("dirty");
+    await key("w", true);
+    await click("Save All");
+    await open(B);
+    expect(source().value).toBe("b2");
+    expect(disk.get(B)).toBe("b2");
+  });
+
+  it("checks disk again after the first of two saves wins and an external writer intervenes", async () => {
+    await start("v0");
+    const ack = pending();
+    afterWrite = () => ack.promise;
+    type("v1");
+    await key("s");
+    type("v2");
+    await key("s");
+    expect(disk.get(A)).toBe("v1");
+    disk.set(A, "outside");
+    await act(async () => ack.release());
+    expect(await screen.findByText(/file on disk changed/)).toBeInTheDocument();
+    expect(writes[1]?.expected).toEqual({ kind: "existing", content: "v1" });
+    expect(disk.get(A)).toBe("outside");
+    expect(source().value).toBe("v2");
+    expect(active()).toHaveClass("dirty");
+    await click("OK");
+  });
+
+  it("cancels the departing tab's F3 highlights and restores its query only on return", async () => {
+    await start("cat cat");
+    await key("f");
+    fireEvent.change(screen.getByPlaceholderText("Find..."), { target: { value: "cat" } });
+    fireEvent.click(screen.getByTitle("Close (Escape)"));
+    const next = () => fireEvent.keyDown(window, { key: "F3" });
+    next();
+    expect(document.querySelectorAll("mark")).toHaveLength(2);
+    disk.set(B, "cat");
+    await open(B);
+    next();
+    expect(document.querySelectorAll("mark")).toHaveLength(0);
+    await key("w");
+    next();
+    expect(document.querySelectorAll("mark")).toHaveLength(2);
+  });
+
+  it("keeps a literal rendered Replace All and intervening syntax through save and reopen", async () => {
+    const raw = "cat \\$x\\$ cat [name][id] cat $z$ ![alt](p.png) <!-- note -->\n\n[id]: /u 'title'";
+    await start(raw);
+    await key("/");
+    await key("h");
+    fireEvent.change(screen.getByPlaceholderText("Find..."), { target: { value: "cat" } });
+    fireEvent.change(screen.getByPlaceholderText("Replace..."), { target: { value: "dog" } });
+    fireEvent.click(screen.getByTitle("Replace All"));
+    fireEvent.click(screen.getByTitle("Close (Escape)"));
+    const doc = editor().state.doc.toJSON();
+    await key("s");
+    expect(disk.get(A)).toBe(raw.replace(/cat/g, "dog"));
+    await key("w");
+    await open(A);
+    expect(editor().state.doc.toJSON()).toEqual(doc);
+  });
+});
+
+describe("published revisions", () => {
+  it("settles the saved bytes when only a tab switch races a named save", async () => {
+    await start("v0");
+    type("v1");
+    const ack = pending();
+    afterWrite = () => ack.promise;
+    await key("s");
+    disk.set(B, "bee");
+    await open(B);
+    await act(async () => ack.release());
+    expect(disk.get(A)).toBe("v1");
+    expect(tabs()[0]).not.toHaveClass("dirty");
+    await key("w");
+    expect(source().value).toBe("v1");
+    expect(active()).not.toHaveClass("dirty");
+  });
+
+  it("has a single completed result for two saves of the same revision", async () => {
+    await start("v0");
+    type("v1");
+    const ack = pending();
+    afterWrite = () => ack.promise;
+    await key("s");
+    await key("s");
+    await act(async () => ack.release());
+    expect(disk.get(A)).toBe("v1");
+    expect(writes).toHaveLength(1);
+    expect(active()).not.toHaveClass("dirty");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("clears dirty when rendered changes to a CRLF frontmatter document cancel out", async () => {
+    await start("---\r\ntitle: Café\r\n---\r\n\r\ntext\r\n");
+    await key("/");
+    const end = editor().state.doc.content.size - 1;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    act(() => { editor().view.dispatch(editor().state.tr.insertText("!", end)); });
+    act(() => { editor().view.dispatch(editor().state.tr.delete(end, end + 1)); });
+    await advance(350);
+    expect(active()).not.toHaveClass("dirty");
+    expect(writes).toHaveLength(0);
+  });
+});
+
+it("hydrates the OS-opened tab before a delayed previous session and keeps its edits", async () => {
+  disk.set(A, "previous");
+  disk.set(B, "launch");
+  launch = { path: B, name: "b.md", content: "launch" };
+  localStorage.setItem("markd-tabs", JSON.stringify({
+    activeTabId: "a", tabs: [
+      { id: "a", fileName: "a.md", filePath: A },
+      { id: "b", fileName: "b.md", filePath: B },
+    ],
+  }));
+  const read = holdRead(A);
+  render(<App />);
+  await waitFor(() => expect(beforeRead).toBeUndefined());
+  expect(active().title).toBe(B);
+  expect(editor().state.doc.textContent).toBe("launch");
+  await key("/");
+  type("edited launch");
+  await act(async () => read.release());
+  // The live watcher performs an independent read on arm. B must already
+  // be hydrated from the launch argument before the watcher starts.
+  await waitFor(() => expect(reads).toEqual([A, "watch " + B, B]));
+  expect(source().value).toBe("edited launch");
+  await key("s");
+  expect(disk.get(B)).toBe("edited launch");
+  expect(disk.get(A)).toBe("previous");
+});
+
+it("never autosaves stale reloaded bytes over an earlier save that publishes late", async () => {
+  await start("v0");
+  const gate = pending();
+  beforeWrite = () => gate.promise;
+  type("v1");
+  await key("s");
+  await key("r");
+  await click("Discard and Reload");
+  expect(source().value).toBe("v0");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  await act(async () => gate.release());
+  expect(disk.get(A)).toBe("v1");
+  await advance(31_000);
+  expect(writes.map(w => w.content)).toEqual(["v1"]);
+  expect(disk.get(A)).toBe("v1");
+});
+
+it("reports one conflict when a burst of saves loses to an external writer", async () => {
+  await start("v0");
+  const gate = pending();
+  beforeWrite = () => gate.promise;
+  type("v1");
+  await key("s");
+  type("v2");
+  await key("s");
+  disk.set(A, "external");
+  await act(async () => gate.release());
+  expect(await screen.findByText(/file on disk changed/)).toBeInTheDocument();
+  await click("OK");
+  expect(disk.get(A)).toBe("external");
+  expect(source().value).toBe("v2");
+  expect(screen.queryByText("Save Failed")).toBeNull();
+});
+
+it.each(["source", "rendered"])("returns to the published revision after undo in %s for an initially empty file", async mode => {
+  await start("");
+  type("first");
+  await key("s");
+  expect(disk.get(A)).toBe("first\n");
+  expect(active()).not.toHaveClass("dirty");
+  if (mode === "source") type("first edit");
+  else {
+    await key("/");
+    act(() => { editor().view.dispatch(editor().state.tr.insertText(" edit", 6)); });
+  }
+  expect(active()).toHaveClass("dirty");
+  if (mode === "source") await key("z");
+  else act(() => { expect(editor().commands.undo()).toBe(true); });
+  if (mode === "source") expect(source().value).toBe("first");
+  else expect(editor().state.doc.textContent).toBe("first");
+  await waitFor(() => expect(active()).not.toHaveClass("dirty"));
+  await key("w");
+  expect(document.querySelector(".markd-modal")).toBeNull();
+  await open(A);
+  if (mode === "rendered") await key("/");
+  expect(source().value).toBe("first\n");
+});
+
+it("keeps an undo stop between two rapid rich keystrokes separated by Ctrl+S", async () => {
+  await start("tail");
+  await key("/");
+  const ed = editor();
+  act(() => { ed.commands.setTextSelection(ed.state.doc.content.size - 1); });
+  const stamp = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+  try {
+    act(() => { ed.view.dispatch(ed.state.tr.insertText("!")); });
+    await key("s");
+    expect(disk.get(A)).toBe("tail!");
+    act(() => { ed.view.dispatch(ed.state.tr.insertText("?")); });
+    expect(ed.state.doc.textContent).toBe("tail!?");
+    act(() => { ed.commands.undo(); });
+    expect(ed.state.doc.textContent).toBe("tail!");
+  } finally {
+    stamp.mockRestore();
+  }
+  await waitFor(() => expect(active()).not.toHaveClass("dirty"));
+});
+
+it("preserves the pending source save as an undo stop during rapid typing", async () => {
+  await start("tail");
+  const ack = pending();
+  afterWrite = () => ack.promise;
+  const stamp = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+  try {
+    fireEvent.input(source(), { target: { value: "tail!" }, inputType: "insertText", data: "!" });
+    await key("s");
+    expect(disk.get(A)).toBe("tail!");
+    fireEvent.input(source(), { target: { value: "tail!?" }, inputType: "insertText", data: "?" });
+    await key("z");
+    expect(source().value).toBe("tail!");
+  } finally {
+    stamp.mockRestore();
+    await act(async () => ack.release());
+  }
+  await waitFor(() => expect(active()).not.toHaveClass("dirty"));
+  expect(disk.get(A)).toBe("tail!");
+});
+
+it("keeps the source anchor if a rich command omits its final update notification", async () => {
+  const raw = '[read][id]\n\n[id]: /doc "hover"\n\ntail';
+  await start(raw);
+  await key("/");
+  const ed = editor();
+  act(() => {
+    ed.view.dispatch(ed.state.tr.insertText("!", ed.state.doc.content.size - 1));
+    // TipTap supports commands that update the view with emitUpdate=false.
+    // Reading a dirty buffer before the history catches up must stay lossless.
+    ed.view.dispatch(ed.state.tr.insertText("?", ed.state.doc.content.size - 1).setMeta("preventUpdate", true));
+  });
+  await key("s");
+  expect(disk.get(A)).toBe(raw + "!?");
+  await key("/");
+  expect(source().value).toBe(raw + "!?");
+  await key("w");
+  await open(A);
+  expect(source().value).toBe(raw + "!?");
+});
+
+it("protects an undo on an inactive tab when Save All races an earlier acknowledgment", async () => {
+  await start("v0");
+  const ack = pending();
+  afterWrite = () => ack.promise;
+  type("v1");
+  await key("s");
+  expect(disk.get(A)).toBe("v1");
+  await key("z");
+  expect(source().value).toBe("v0");
+  disk.set(B, "b");
+  await open(B);
+  type("b+");
+  afterWrite = undefined;
+  await key("w", true);
+  await click("Save All");
+  expect(disk.get(B)).toBe("b+");
+  expect(tabs()).toHaveLength(2);
+  expect(await screen.findByText(/save is still in progress/i)).toBeInTheDocument();
+  await act(async () => ack.release());
+  await click("OK");
+  await act(async () => { fireEvent.click(tabs().find(tab => tab.title === A)!); });
+  expect(source().value).toBe("v0");
+  expect(active()).toHaveClass("dirty");
+  await key("w", true);
+  await click("Save All");
+  expect(disk.get(A)).toBe("v0");
+  expect(disk.get(B)).toBe("b+");
+  expect(tabs()).toHaveLength(0);
+  await open(A);
+  expect(source().value).toBe("v0");
+});

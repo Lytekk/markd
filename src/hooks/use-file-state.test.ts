@@ -169,7 +169,9 @@ describe("useFileState save ownership", () => {
       await pendingSave;
     });
 
-    expect(result.current.savedContent).toBe("saved");
+    // The previous bytes actually landed. A retry compares against this
+    // version, while the live second edit remains unsaved.
+    expect(result.current.savedContent).toBe("first edit");
     expect(result.current.isDirty).toBe(true);
   });
 
@@ -196,7 +198,7 @@ describe("useFileState save ownership", () => {
 
     act(() => result.current.markDirty());
     const firstSave = result.current.handleSave();
-    expect(saveToFileMock).toHaveBeenCalledWith("/tmp/a.md", "first edit");
+    expect(saveToFileMock).toHaveBeenCalledWith("/tmp/a.md", "first edit", { kind: "existing", content: "saved" });
 
     markdown = "second edit";
     act(() => result.current.markDirty());
@@ -209,7 +211,7 @@ describe("useFileState save ownership", () => {
     await act(async () => {
       await Promise.resolve();
     });
-    expect(saveToFileMock).toHaveBeenLastCalledWith("/tmp/a.md", "second edit");
+    expect(saveToFileMock).toHaveBeenLastCalledWith("/tmp/a.md", "second edit", { kind: "existing", content: "first edit" });
 
     finishSecond?.(true);
     await act(async () => {
@@ -245,7 +247,7 @@ describe("useFileState save ownership", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(29_000);
     });
-    expect(saveToFileMock).toHaveBeenCalledWith("/tmp/a.md", "second edit");
+    expect(saveToFileMock).toHaveBeenCalledWith("/tmp/a.md", "second edit", { kind: "existing", content: "saved" });
   });
 
   it("arms autosave when a dirty named tab becomes the active buffer", async () => {
@@ -266,7 +268,7 @@ describe("useFileState save ownership", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);
     });
-    expect(saveToFileMock).toHaveBeenCalledWith("/tmp/a.md", "edited");
+    expect(saveToFileMock).toHaveBeenCalledWith("/tmp/a.md", "edited", { kind: "existing", content: "saved" });
   });
 
   it("pauses autosave across a modal and resumes with a fresh full debounce", async () => {
@@ -296,7 +298,7 @@ describe("useFileState save ownership", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1);
     });
-    expect(saveToFileMock).toHaveBeenCalledWith("/tmp/a.md", "edited");
+    expect(saveToFileMock).toHaveBeenCalledWith("/tmp/a.md", "edited", { kind: "existing", content: "saved" });
   });
 
   it("does not let a queued autosave start after its path is paused", async () => {
@@ -379,7 +381,7 @@ describe("useFileState save ownership", () => {
       await vi.advanceTimersByTimeAsync(30_000);
     });
     expect(saveToFileMock).toHaveBeenCalledTimes(2);
-    expect(saveToFileMock).toHaveBeenLastCalledWith("/tmp/a.md", "edited");
+    expect(saveToFileMock).toHaveBeenLastCalledWith("/tmp/a.md", "edited", { kind: "existing", content: "saved" });
   });
 
   it("retries a failed autosave while the same buffer revision remains dirty", async () => {

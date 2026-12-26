@@ -1,5 +1,6 @@
 import Text from "@tiptap/extension-text";
 import Code from "@tiptap/extension-code";
+import type { Node as PMNode } from "@tiptap/pm/model";
 import { MarkdownSerializerState } from "prosemirror-markdown";
 
 /**
@@ -26,17 +27,41 @@ export function minimalMarkdownEscape(
   str: string,
   startOfLine = false,
   extra: RegExp | null = null,
+  moreInline = false,
 ): string {
-  let out = str.replace(/[`*\\~\[\]_]/g, (m, i: number) =>
-    shouldEscape(str, i) ? "\\" + m : m,
-  );
+  // A word character after the second dollar prevents a math closer
+  // (e.g. "$5 and $6"). A formatting boundary may split a formula or
+  // link label into several PM text nodes.
+  const math = /\$\$|\$[^$]+\$(?!\w)/.test(str) || (moreInline && /\$(?!\d)/.test(str));
+  const lastLink = Math.max(str.lastIndexOf("]("), str.lastIndexOf("]["));
+  const lastClose = str.lastIndexOf("]");
+  let out = str.replace(/[`*\\~\[_$]/g, (m, i: number) => {
+    if (m === "$") return math ? "\\$" : m;
+    if (m === "[") {
+      // Escape both labels: after escaping [text], [id] alone can still
+      // resolve against a definition elsewhere. Images can be shortcuts.
+      const opensLink = i < lastLink || str[i - 1] === "]" || str[i - 1] === "!";
+      return opensLink || (moreInline && i > lastClose) ? "\\[" : m;
+    }
+    return shouldEscape(str, i) ? "\\" + m : m;
+  });
+
+  // Escape the opener only. Comparisons, ampersands in prose and query
+  // strings are distinct from tags, HTML entities and angle autolinks.
+  out = out
+    .replace(/&(?=(?:[a-z][a-z0-9]{1,31}|#\d{1,7}|#x[\da-f]{1,6});)/gi, "\\&")
+    .replace(/<(?=[!?]|\/?[a-z][^<>]*>|[^<>\s@]+@[^<>\s]+>)/gi, "\\<");
   if (startOfLine) {
-    // Same line-start rules as prosemirror-markdown: bullets, blockquotes,
-    // headings and ordered-list markers ARE markup at column 0.
+    // The start of an ordinary list item's paragraph is also a task-marker
+    // position. Reference definitions can silently redirect earlier links.
     out = out
-      .replace(/^(\+[ ]|[\-*>])/, "\\$&")
+      // A block tag can start an HTML block even without its closing '>'.
+      .replace(/^(\s*)<(?=\/?[a-z][\w-]*(?:\s|$))/i, "$1\\<")
+      .replace(/^(\s*)\[(?=[ xX]\](?:[ \t]|$)|[^\[\]]+\]:)/, "$1\\[")
+      .replace(/^(\s*)([\-*>]|\+(?=\s|$))/, "$1\\$2")
       .replace(/^(\s*)(#{1,6})(\s|$)/, "$1\\$2$3")
-      .replace(/^(\s*\d+)\.\s/, "$1\\. ");
+      .replace(/^(\s*\d+)([.)])(?=\s|$)/, "$1\\$2")
+      .replace(/^(\s*)_(?=(?:\s*_){2,}\s*$)/, "$1\\_");
   }
   if (extra) out = out.replace(extra, "\\$&");
   return out;
@@ -64,15 +89,6 @@ function shouldEscape(str: string, i: number): boolean {
   const ch = str[i]!;
   // Backtick opens code anywhere; backslash starts an escape. Always escape.
   if (ch === "`" || ch === "\\") return true;
-  // `[` opens a link/reference ONLY when a later `]` is immediately followed by
-  // `(` (inline link) or `[` (reference). Bare prose brackets — `[F#282]`,
-  // `[[wiki]]`, `[1.981,4.039]` — render literally, so escaping every `[` was
-  // pure diff-churn that damaged journal/spec docs on every save. (markd
-  // round-trip damage, repaired 2026-06-15.)
-  if (ch === "[") return /\]\(|\]\[/.test(str.slice(i));
-  // `]` stays inert: any link-OPENING `[` is escaped above, so no `]` can close
-  // a link.
-  if (ch === "]") return false;
   // A single `~` is plain text; only `~~` opens strikethrough.
   if (ch === "~") return str[i - 1] === "~" || str[i + 1] === "~";
   // `*` / `_`: a LITERAL delimiter in a text node only re-parses as emphasis if
@@ -134,16 +150,25 @@ export function applyMinimalEscaping(): void {
 /**
  * Text node whose markdown serialize rule does NOT HTML-entity-escape.
  * Overrides tiptap-markdown's default via getMarkdownSpec's
- * `{...default, ...extensionStorage}` precedence. Writing `<` literally is
- * correct for source fidelity: `< ` in prose isn't a valid tag start, and
- * actual raw tags were already dropped at parse time (separate known issue).
+ * `{...default, ...extensionStorage}` precedence. Literal tag openers are
+ * escaped by the text policy. Authored raw HTML has separate atom serializers.
  */
 export const FaithfulText = Text.extend({
   addStorage() {
     return {
       markdown: {
-        serialize(state: MarkdownSerializerState, node: { text: string }) {
-          state.text(node.text);
+        serialize(
+          state: MarkdownSerializerState & { inAutolink?: boolean; atBlockStart?: boolean },
+          node: PMNode, parent: PMNode, index: number,
+        ) {
+          // The URL inside <...> is already syntax. Escapes there change
+          // the destination. For literal text pass the inline context that
+          // state.text's default call to esc() cannot see.
+          const text = node.text!;
+          const escaped = state.inAutolink ? text : minimalMarkdownEscape(
+            text, state.atBlockStart, state.options.escapeExtraCharacters, index + 1 < parent.childCount,
+          );
+          state.text(escaped, false);
         },
         parse: {
           // handled by markdown-it
@@ -170,7 +195,7 @@ export const FaithfulCode = Code.extend({
  */
 export function ensureTrailingNewline(md: string, reference: string): string {
   if (md === "") return "";
-  const wantsNewline = reference === "" || reference.endsWith("\n");
+  const wantsNewline = reference === "" || /[\r\n]$/.test(reference);
   if (wantsNewline && !md.endsWith("\n")) return md + "\n";
   return md;
 }
@@ -181,9 +206,49 @@ export function ensureTrailingNewline(md: string, reference: string): string {
  * on its first dirty save.
  */
 export function matchLineEndings(md: string, reference: string): string {
-  if (!reference.includes("\r\n")) return md;
-  // Normalize first so pre-existing CRLF isn't doubled, then convert.
-  return md.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n");
+  if (!reference.includes("\r")) return md;
+  const normalized = md.replace(/\r\n?/g, "\n");
+  const endings = reference.match(/\r\n?|\n/g)!;
+  const first = endings[0]!;
+  if (endings.every((ending) => ending === first)) return normalized.replace(/\n/g, first);
+
+  // Mixed endings: anchor the suffix, then find surviving lines in order.
+  // A single suffix offset loses the original endings *between* edits.
+  // Pair changed lines positionally within each gap. New lines inherit
+  // the first separator. Each occurrence is consumed at most once.
+  const before = reference.split(/\r\n?|\n/);
+  const after = normalized.split("\n");
+  let suffix = 0;
+  while (
+    suffix < Math.min(before.length, after.length) &&
+    before[before.length - 1 - suffix] === after[after.length - 1 - suffix]
+  ) suffix++;
+  const positions = new Map<string, number[]>();
+  for (let i = before.length - suffix - 1; i >= 0; i--) {
+    const line = before[i]!;
+    const stack = positions.get(line);
+    if (stack) stack.push(i);
+    else positions.set(line, [i]);
+  }
+  const chosen: string[] = [];
+  let next = 0;
+  const pairGap = (to: number, end: number) => {
+    while (chosen.length < to) chosen.push(next < end ? endings[next++] ?? first : first);
+  };
+  for (let j = 0; j < after.length - suffix; j++) {
+    const stack = positions.get(after[j]!);
+    if (!stack) continue;
+    while (stack.length && stack[stack.length - 1]! < next) stack.pop();
+    const i = stack.pop();
+    if (i === undefined) continue;
+    pairGap(j, i);
+    chosen.push(endings[i] ?? first);
+    next = i + 1;
+  }
+  pairGap(after.length - suffix, before.length - suffix);
+  for (let i = before.length - suffix; i < endings.length; i++) chosen.push(endings[i]!);
+  let index = 0;
+  return normalized.replace(/\n/g, () => chosen[index++]!);
 }
 
 /**

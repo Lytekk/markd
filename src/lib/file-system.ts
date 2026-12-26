@@ -1,5 +1,10 @@
 // File system abstraction — uses Tauri APIs when available, falls back to browser File System Access API
 
+import { queueFileWrite } from "./file-write-queue";
+import { confirmModal } from "./modal";
+import { normalizePathKey, samePath } from "./path-identity";
+import type { SaveOutcome } from "./save-outcome";
+
 export interface FileEntry {
   name: string;
   path: string;
@@ -16,15 +21,30 @@ function isMarkdownFile(name: string): boolean {
   return MD_EXTENSIONS.some((ext) => name.toLowerCase().endsWith(ext));
 }
 
-/**
- * A Save As either wrote, was dismissed by the user, or failed. Collapsing the
- * last two into `null` made a failed write look exactly like a cancel, so a save
- * that never happened was reported to the user as nothing at all.
- */
+export type DiskVersion = { kind: "existing"; content: string } | { kind: "missing" };
+export type WriteResult = true | false | "conflict";
 export type SaveAsResult =
   | { status: "saved"; path: string; name: string }
-  | { status: "cancelled" }
-  | { status: "failed" };
+  | { status: Exclude<SaveOutcome, "written"> };
+
+// A read (e.g. from another instance) can finish between accepting a picker
+// and acknowledging a write. It must not install a second owner of that path.
+const publishing = new Set<string>();
+export function isSaveAsPending(path: string): boolean {
+  return publishing.has(normalizePathKey(path));
+}
+
+export interface SaveAsGuard {
+  /** Re-check both after the picker and at the head of the target's write queue. */
+  isCurrent: () => boolean;
+  isOpen: (path: string) => boolean;
+  /** Choosing the original path must use the buffer's baseline, even after a conflict. */
+  source?: {
+    path: string;
+    getBaseline: () => string;
+    published: (expected: string, content: string) => void;
+  };
+}
 
 export function isTauri(): boolean {
   // Tauri v2 exposes the IPC bridge as __TAURI_INTERNALS__ by default;
@@ -75,19 +95,75 @@ async function tauriOpenFile(defaultPath?: string): Promise<{
   return { content, path, name };
 }
 
-async function tauriSaveFile(path: string, content: string): Promise<boolean> {
+async function tauriSaveFile(path: string, content: string, expected: DiskVersion): Promise<WriteResult> {
   try {
     const { invoke } = await import("@tauri-apps/api/core");
-    await invoke("write_file", { path, content });
+    await invoke("write_file", { path, content, expected });
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return String(error).includes("MARKD_DISK_CONFLICT") ? "conflict" : false;
   }
+}
+
+function checkTarget(guard: SaveAsGuard, path: string): SaveAsResult | null {
+  if (!guard.isCurrent()) return { status: "superseded" };
+  if (guard.isOpen(path)) return { status: "in-use" };
+  return null;
+}
+
+/**
+ * Bind overwrite consent to the actual version inspected after the picker.
+ * The native command checks it again at publication, including create-only
+ * semantics for a new file. Never adopt the freshly read bytes as the baseline
+ * of a document we already have open.
+ */
+async function writePickedFile(selected: string, content: string, guard: SaveAsGuard): Promise<SaveAsResult> {
+  const stale = checkTarget(guard, selected);
+  if (stale) return stale;
+  const { invoke } = await import("@tauri-apps/api/core");
+  const { path, expected } = await invoke<{ path: string; expected: DiskVersion }>(
+    "save_target", { path: selected },
+  );
+  const blocked = checkTarget(guard, path);
+  if (blocked) return blocked;
+  const source = samePath(guard.source?.path, path) ? guard.source : undefined;
+  if (!source && expected.kind === "existing") {
+    const choice = await confirmModal({
+      title: "Replace Existing File?",
+      message: `Replace the current contents of "${path}"?`,
+      tone: "warning",
+      buttons: [
+        { label: "Replace", value: "replace", variant: "danger" },
+        { label: "Cancel", value: "cancel" },
+      ],
+      defaultValue: "cancel",
+      isCurrent: () => !checkTarget(guard, path),
+    });
+    if (choice !== "replace") return { status: "cancelled" };
+  }
+  return queueFileWrite<SaveAsResult>(path, async () => {
+    const rejected = checkTarget(guard, path);
+    if (rejected) return rejected;
+    const version: DiskVersion = source ? { kind: "existing", content: source.getBaseline() } : expected;
+    const key = normalizePathKey(path);
+    publishing.add(key);
+    try {
+      const ok = await tauriSaveFile(path, content, version);
+      if (ok !== true) return { status: ok === "conflict" ? "conflict" : "failed" };
+      if (source && version.kind === "existing") source.published(version.content, content);
+      // The bytes landed. The owner separately decides whether its live
+      // revision is still the one that was written.
+      return { status: "saved", path, name: path.split(/[/\\]/).pop()! };
+    } finally {
+      publishing.delete(key);
+    }
+  });
 }
 
 async function tauriSaveFileAs(
   content: string,
-  suggestedName = "untitled.md",
+  suggestedName: string,
+  guard: SaveAsGuard,
 ): Promise<SaveAsResult> {
   const { save } = await import("@tauri-apps/plugin-dialog");
 
@@ -97,12 +173,7 @@ async function tauriSaveFileAs(
   });
 
   if (!path) return { status: "cancelled" };
-  // Route through tauriSaveFile so every desktop write uses the hardened native
-  // atomic command after the dialog has granted this selected path's scope.
-  const ok = await tauriSaveFile(path, content);
-  if (!ok) return { status: "failed" };
-  const name = path.split(/[/\\]/).pop() ?? suggestedName;
-  return { status: "saved", path, name };
+  return writePickedFile(path, content, guard);
 }
 
 async function tauriOpenDirectory(): Promise<{
@@ -199,12 +270,15 @@ async function browserOpenFile(): Promise<{
 }
 
 async function browserSaveFile(
-  _path: string,
   content: string,
+  expected: DiskVersion,
   handle?: FileSystemFileHandle,
-): Promise<boolean> {
+): Promise<WriteResult> {
   if (!handle) return false;
   try {
+    if (expected.kind !== "existing" || await (await handle.getFile()).text() !== expected.content) {
+      return "conflict";
+    }
     const writable = await handle.createWritable();
     await writable.write(content);
     await writable.close();
@@ -216,7 +290,8 @@ async function browserSaveFile(
 
 async function browserSaveFileAs(
   content: string,
-  suggestedName = "untitled.md",
+  suggestedName: string,
+  guard: SaveAsGuard,
 ): Promise<SaveAsResult> {
   if (typeof window.showSaveFilePicker !== "function") {
     // Firefox and Safari have no File System Access API at all.
@@ -235,14 +310,19 @@ async function browserSaveFileAs(
     const name = error instanceof DOMException ? error.name : "";
     return name === "AbortError" ? { status: "cancelled" } : { status: "failed" };
   }
-  try {
-    const writable = await handle.createWritable();
-    await writable.write(content);
-    await writable.close();
-    return { status: "saved", path: handle.name, name: handle.name };
-  } catch {
-    return { status: "failed" };
-  }
+  const path = handle.name;
+  return queueFileWrite<SaveAsResult>(path, async () => {
+    const blocked = checkTarget(guard, path);
+    if (blocked) return blocked;
+    const source = samePath(guard.source?.path, path) ? guard.source : undefined;
+    const expected = source ? source.getBaseline() : await (await handle.getFile()).text();
+    const stale = checkTarget(guard, path);
+    if (stale) return stale;
+    const ok = await browserSaveFile(content, { kind: "existing", content: expected }, handle);
+    if (ok !== true) return { status: ok === "conflict" ? "conflict" : "failed" };
+    source?.published(expected, content);
+    return { status: "saved", path, name: path };
+  });
 }
 
 // ── Public API ─────────────────────────────────────────────────────
@@ -254,16 +334,24 @@ export async function openFile(defaultPath?: string) {
 export async function saveToFile(
   path: string,
   content: string,
+  expected: DiskVersion,
   handle?: FileSystemFileHandle,
-): Promise<boolean> {
-  return isTauri() ? tauriSaveFile(path, content) : browserSaveFile(path, content, handle);
+): Promise<WriteResult> {
+  return isTauri() ? tauriSaveFile(path, content, expected) : browserSaveFile(content, expected, handle);
 }
 
 export async function saveFileAs(
   content: string,
-  suggestedName?: string,
+  suggestedName: string,
+  guard: SaveAsGuard,
 ): Promise<SaveAsResult> {
-  return isTauri() ? tauriSaveFileAs(content, suggestedName) : browserSaveFileAs(content, suggestedName);
+  try {
+    return await (isTauri()
+      ? tauriSaveFileAs(content, suggestedName, guard)
+      : browserSaveFileAs(content, suggestedName, guard));
+  } catch {
+    return { status: "failed" };
+  }
 }
 
 export async function openDirectory() {
@@ -328,7 +416,7 @@ function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
-export async function exportAsHtml(html: string, title: string): Promise<void> {
+export async function exportAsHtml(html: string, title: string, isOpen: (path: string) => boolean): Promise<void> {
   const styles = Array.from(document.styleSheets)
     .flatMap((sheet) => {
       try {
@@ -366,8 +454,8 @@ export async function exportAsHtml(html: string, title: string): Promise<void> {
       filters: [{ name: "HTML", extensions: ["html"] }],
     });
     if (!path) return;
-    const { invoke } = await import("@tauri-apps/api/core");
-    await invoke("write_file", { path, content: fullHtml });
+    const result = await writePickedFile(path, fullHtml, { isCurrent: () => true, isOpen });
+    if (result.status !== "saved" && result.status !== "cancelled") throw new Error(result.status);
     return;
   }
 

@@ -49,6 +49,10 @@ export function renderMathToHtml(latex: string, displayMode: boolean): string {
   }
 }
 
+// tiptap-markdown invokes setup on every parse, including each changed
+// block validated before a save. Register each parser's grammar only once.
+const mathParsers = new WeakSet<MdLike>();
+
 /**
  * Register the math tokenizer and override its render rules so markdown-it emits
  * the data-latex bridge (raw source in an HTML attribute) instead of KaTeX HTML.
@@ -57,7 +61,9 @@ export function renderMathToHtml(latex: string, displayMode: boolean): string {
  * AND block tokenizing.
  */
 export function setupMathMarkdown(md: MdLike): void {
+  if (mathParsers.has(md)) return;
   md.use(katexPlugin);
+  mathParsers.add(md);
   const esc = md.utils.escapeHtml;
   md.renderer.rules.math_inline = (t, i) => `<span data-latex="${esc(t[i]!.content)}"></span>`;
   // Block content carries a trailing newline from the fence; trim so the stored
@@ -204,10 +210,11 @@ export const BlockMath = Node.create({
     return {
       markdown: {
         serialize(
-          state: { write: (s: string) => void; closeBlock: (n: unknown) => void },
+          state: { text: (s: string, escape: boolean) => void; closeBlock: (n: unknown) => void },
           node: { attrs: { latex: string } },
         ) {
-          state.write("$$\n" + node.attrs.latex + "\n$$");
+          // text() reapplies the enclosing list and quote prefixes on each line.
+          state.text("$$\n" + node.attrs.latex + "\n$$", false);
           state.closeBlock(node);
         },
         // Tokenizer + render-rule overrides are registered by InlineMath's setup

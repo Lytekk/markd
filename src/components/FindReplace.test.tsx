@@ -1,9 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, cleanup, fireEvent } from "@testing-library/react";
+import { act, render, screen, cleanup, fireEvent } from "@testing-library/react";
 import { Editor as TiptapEditor } from "@tiptap/core";
 import { getExtensions } from "@/lib/editor-extensions";
 import { FindReplace, type FindUiState } from "./FindReplace";
-import { editorSearchBackend } from "@/lib/search-backend";
+import { editorSearchBackend, textareaSearchBackend } from "@/lib/search-backend";
 
 let editor: TiptapEditor;
 
@@ -101,4 +101,51 @@ describe("FindReplace per-tab state recall", () => {
     render(<FindReplace backend={editorSearchBackend(editor)} showReplace={false} onClose={() => {}} />);
     expect((screen.getByPlaceholderText("Find...") as HTMLInputElement).value).toBe("");
   });
+});
+
+describe("rendered panel operations", () => {
+  it("publishes navigation immediately and replaces only the numbered result", () => {
+    const backend = editorSearchBackend(editor);
+    render(<FindReplace backend={backend} showReplace onClose={() => {}} initialState={savedState} />);
+    fireEvent.click(screen.getByTitle("Next (Enter)"));
+    expect(screen.getByText("2 of 2")).toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("Replace"));
+    expect(editor.state.doc.textContent).toBe("foo bar qux");
+    expect(screen.getByText("1 of 1")).toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("Replace All"));
+    expect(editor.state.doc.textContent).toBe("qux bar qux");
+    expect(screen.getByText("No results")).toBeInTheDocument();
+  });
+});
+
+it("refreshes a Source panel from zero through reload and honors both query toggles", () => {
+  const ta = document.createElement("textarea");
+  ta.value = "mat";
+  const backend = textareaSearchBackend({
+    getTextarea: () => ta,
+    getText: () => ta.value,
+    setText: text => { ta.value = text; },
+    listenToInput: false,
+  });
+  const { unmount } = render(
+    <FindReplace backend={backend} showReplace onClose={() => {}} initialState={{
+      ...savedState, searchTerm: "cat|dog", replaceTerm: "$1", useRegex: true, wholeWord: true,
+    }} />,
+  );
+  expect(screen.getByText("No results")).toBeInTheDocument();
+  ta.value = "😀 cat scat dog";
+  act(() => backend.refresh());
+  expect(screen.getByText("1 of 2")).toBeInTheDocument();
+  fireEvent.click(screen.getByTitle("Replace"));
+  expect(ta.value).toBe("😀 $1 scat dog");
+  expect(screen.getByText("1 of 1")).toBeInTheDocument();
+  ta.value = "elsewhere cat";
+  fireEvent.click(screen.getByTitle("Replace All"));
+  expect(ta.value).toBe("elsewhere $1");
+  unmount();
+  ta.value = "cat";
+  backend.refresh();
+  expect(backend.getState().count).toBe(0);
+  backend.findPrevious();
+  expect([ta.selectionStart, ta.selectionEnd]).toEqual([0, 3]);
 });

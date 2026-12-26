@@ -4,7 +4,7 @@ import type { TextRange } from "./text-search";
 
 // The textarea backend must mirror the PM extension's semantics exactly
 // (search-and-replace.ts): apply resets to the first match; next/prev wrap;
-// replace clamps the index; replaceAll empties; clear keeps the term so F3
+// replace clamps the index; replaceAll recomputes; clear keeps the term so F3
 // can resume; findNext re-runs a dry search then ADVANCES (PM parity).
 
 const OPTS = { caseSensitive: false, useRegex: false, wholeWord: false };
@@ -61,7 +61,7 @@ describe("textareaSearchBackend", () => {
     expect(backend.getState()).toEqual({ count: 1, currentIndex: 0, error: null });
   });
 
-  it("replaceAll rewrites every match in one setText and empties results", () => {
+  it("replaceAll rewrites every match in one setText and clears exhausted results", () => {
     const { backend, setText } = makeBackend("cat dog cat");
     backend.apply({ ...OPTS, searchTerm: "cat" });
     backend.replaceAll("bird");
@@ -167,4 +167,108 @@ describe("refresh", () => {
     expect(backend.getState().count).toBe(2); // getText still returns old text
     expect(onResults).toHaveBeenCalled();
   });
+});
+
+describe("source replacement against the live buffer", () => {
+  const query = { ...OPTS, searchTerm: "cat" };
+
+  it.each(["replace", "replaceAll"] as const)("%s never uses pre-reload offsets", (action) => {
+    const { backend, setText, text } = makeBackend("cat");
+    backend.apply(query);
+    setText("dog cat");
+    backend[action]("X");
+    expect(text()).toBe("dog X");
+    setText("dog");
+    setText.mockClear();
+    backend[action]("Y");
+    expect(setText).not.toHaveBeenCalled();
+    expect(backend.getState()).toMatchObject({ count: 0, currentIndex: -1 });
+    setText("😀cat");
+    backend[action]("Z");
+    expect(text()).toBe("😀Z");
+  });
+
+  it("validates the entire current query even when the old substring is still there", () => {
+    const { backend, setText, text } = makeBackend("cat cat");
+    backend.apply({ ...query, wholeWord: true });
+    setText("cats cat");
+    backend.replaceAll("X");
+    expect(text()).toBe("cats X");
+    setText("cat cat cat");
+    backend.findPrevious();
+    expect(backend.getState()).toMatchObject({ count: 3, currentIndex: 2 });
+    setText("cat");
+    backend.replace("Z");
+    expect(text()).toBe("Z");
+  });
+
+  it("keeps a zero-hit query live through refresh, edits, undo and explicit clear", () => {
+    const { backend, setText, ta, text } = makeBackend("mat");
+    backend.apply(query);
+    ta.value = "cat mat";
+    ta.dispatchEvent(new Event("input"));
+    expect(backend.getState()).toMatchObject({ count: 1, currentIndex: 0 });
+    setText("mat");
+    backend.refresh();
+    setText("cat mat");
+    backend.refresh();
+    expect(backend.getState()).toMatchObject({ count: 1, currentIndex: 0 });
+    backend.replace("dog");
+    expect(text()).toBe("dog mat");
+    backend.clear();
+    setText("cat mat");
+    backend.refresh();
+    backend.replaceAll("X");
+    expect(text()).toBe("cat mat");
+    expect(backend.getState().count).toBe(0);
+    backend.findNext();
+    expect(backend.getState().count).toBe(1);
+  });
+
+  it("cancels a deferred reveal when another action takes ownership", async () => {
+    const { backend, ta, reveal, text } = makeBackend("cat cat cat");
+    backend.apply(query);
+    backend.replace("dog");
+    ta.value = text();
+    backend.next();
+    await new Promise(requestAnimationFrame);
+    expect(reveal).toHaveBeenLastCalledWith(ta, { start: 8, end: 11 }, false);
+    backend.replace("fox");
+    ta.value = text();
+    backend.clear();
+    reveal.mockClear();
+    await new Promise(requestAnimationFrame);
+    expect(reveal).not.toHaveBeenCalled();
+  });
+
+  it("recomputes once per edit even if the replacement itself matches", () => {
+    const { backend, text } = makeBackend("😀😀");
+    backend.apply({ ...query, useRegex: true, searchTerm: "^." });
+    backend.replaceAll("$1");
+    expect(text()).toBe("$1😀");
+    expect(backend.getState()).toMatchObject({ count: 1, currentIndex: 0 });
+    backend.replace("\ud800");
+    expect(text()).toBe("$1😀");
+  });
+});
+
+it("F3 can seed an empty applied term without a document change", () => {
+  const { backend } = makeBackend("a a");
+  backend.apply({ ...OPTS, searchTerm: "" });
+  backend.findNext("a");
+  expect(backend.getState()).toMatchObject({ currentIndex: 1, count: 2 });
+});
+
+it("uses a superseding edit when publishing post-replacement results", () => {
+  let text = "cat cat";
+  const backend = textareaSearchBackend({
+    getText: () => text,
+    setText: next => { text = "cat " + next; },
+    getTextarea: () => null,
+    listenToInput: false,
+  });
+  backend.apply({ ...OPTS, searchTerm: "cat" });
+  backend.replaceAll("x");
+  expect(text).toBe("cat x x");
+  expect(backend.getState()).toMatchObject({ currentIndex: 0, count: 1 });
 });

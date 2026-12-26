@@ -9,6 +9,7 @@ mod file_ops;
 
 const PATH_AUTHORIZATION_ERROR_CODE: &str = "MARKD_PATH_NOT_AUTHORIZED";
 const PATH_UNAVAILABLE_ERROR_CODE: &str = "MARKD_PATH_UNAVAILABLE";
+const DISK_CONFLICT_ERROR_CODE: &str = "MARKD_DISK_CONFLICT";
 
 #[derive(Serialize, Clone)]
 struct OpenedFile {
@@ -109,8 +110,8 @@ fn get_opened_file_from_args(app: &tauri::AppHandle) -> Result<Option<OpenedFile
     };
     let canonical_path = grant_file_access(app, &file_path)?;
 
-    let content = std::fs::read_to_string(&canonical_path)
-        .map_err(|e| io_error("read this file", &e))?;
+    let content =
+        std::fs::read_to_string(&canonical_path).map_err(|e| io_error("read this file", &e))?;
     let name = canonical_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -220,16 +221,44 @@ fn read_file(app: tauri::AppHandle, path: String) -> Result<String, String> {
     Ok(content)
 }
 
+#[derive(Serialize)]
+struct SaveTarget {
+    path: String,
+    expected: file_ops::ExpectedDisk,
+}
+
+/// Return the picker identity and baseline together. The picker can name an
+/// existing document through an alias. It never needs a new asset scope.
 #[tauri::command]
-fn write_file(app: tauri::AppHandle, path: String, content: String) -> Result<(), String> {
-    let path = Path::new(&path);
-    ensure_allowed_path(&app, path)?;
-    file_ops::write_atomic(path, content.as_bytes()).map_err(|e| {
-        io_error(
-            "save this file; its previous contents were left unchanged",
-            &e,
-        )
-    })
+fn save_target(app: tauri::AppHandle, path: String) -> Result<SaveTarget, String> {
+    let target = ensure_allowed_path(&app, Path::new(&path))?;
+    let expected =
+        file_ops::read_expected(&target).map_err(|e| io_error("read the save destination", &e))?;
+    let path = file_ops::display_path(&target)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "Unable to represent the save destination.".to_string())?;
+    Ok(SaveTarget { path, expected })
+}
+
+fn write_error(error: file_ops::WriteError) -> String {
+    match error {
+        file_ops::WriteError::Conflict => format!(
+            "{DISK_CONFLICT_ERROR_CODE}: The file changed on disk. Check the current version before saving."
+        ),
+        file_ops::WriteError::Io(error) => io_error("save this file", &error),
+    }
+}
+
+#[tauri::command]
+fn write_file(
+    app: tauri::AppHandle,
+    path: String,
+    content: String,
+    expected: file_ops::ExpectedDisk,
+) -> Result<(), String> {
+    let target = ensure_allowed_path(&app, Path::new(&path))?;
+    file_ops::write_atomic(&target, content.as_bytes(), &expected).map_err(write_error)
 }
 
 #[derive(Serialize, Clone)]
@@ -292,6 +321,8 @@ fn rename_path(app: tauri::AppHandle, from: String, to: String) -> Result<(), St
 #[tauri::command]
 fn trash_path(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let path = Path::new(&path);
+    let _guard = file_ops::lock_mutations()
+        .map_err(|e| io_error("move this item to the recycle bin", &e))?;
     ensure_allowed_path(&app, path)?;
     trash::delete(path).map_err(|_| "Unable to move this item to the recycle bin.".to_string())
 }
@@ -503,6 +534,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_opened_file,
             read_file,
+            save_target,
             write_file,
             read_dir,
             create_file,
@@ -531,4 +563,45 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use file_ops::ExpectedDisk;
+    use serde_json::json;
+
+    #[test]
+    fn picker_expectations_round_trip_as_required_write_arguments() {
+        for expected in [
+            json!({"kind": "existing", "content": "\u{feff}a\r\nb\n"}),
+            json!({"kind": "missing"}),
+        ] {
+            let target = SaveTarget {
+                path: "document.md".into(),
+                expected: serde_json::from_value(expected.clone()).unwrap(),
+            };
+            assert_eq!(
+                serde_json::to_value(target).unwrap(),
+                json!({"path": "document.md", "expected": expected})
+            );
+        }
+        for invalid in [
+            json!(null),
+            json!({}),
+            json!({"kind": "existing"}),
+            json!({"kind": "existing", "content": null}),
+            json!({"kind": "missing", "content": "old"}),
+            json!({"kind": "unknown"}),
+        ] {
+            assert!(serde_json::from_value::<ExpectedDisk>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn only_disk_conflicts_get_the_conflict_prefix() {
+        assert!(write_error(file_ops::WriteError::Conflict).starts_with("MARKD_DISK_CONFLICT:"));
+        let protected = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(!write_error(protected.into()).starts_with("MARKD_DISK_CONFLICT:"));
+    }
 }
