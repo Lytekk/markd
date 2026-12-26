@@ -26,6 +26,13 @@ const AUTO_SAVE_DELAY_MS = 30_000;
 const AUTO_SAVE_RETRY_DELAY_MS = 5_000;
 const AUTO_SAVE_MAX_RETRIES = 3;
 
+interface ScheduledSave {
+  revision: number;
+  filePath: string;
+  attempt: number;
+  due: number;
+}
+
 export interface AutoSavePause {
   id: symbol;
   filePath: string | null;
@@ -77,17 +84,22 @@ export function useFileState(tabs?: TabOwners) {
   // buffer revision it captured; otherwise it wrote an older snapshot and the
   // visible buffer must stay dirty for a later save.
   const contentRevisionRef = useRef(0);
+  const scheduledSave = useRef<ScheduledSave | null>(null);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoSavePausesRef = useRef(new Map<symbol, string | null>());
   const scheduleAutoSaveRef = useRef<(revision: number, filePath: string | null, attempt?: number) => void>(
     () => {},
   );
-  const clearAutoSave = useCallback(() => {
-    if (autoSaveTimerRef.current) {
+  const stopTimer = useCallback(() => {
+    if (autoSaveTimerRef.current !== null) {
       clearTimeout(autoSaveTimerRef.current);
       autoSaveTimerRef.current = null;
     }
   }, []);
+  const clearAutoSave = useCallback(() => {
+    stopTimer();
+    scheduledSave.current = null;
+  }, [stopTimer]);
   const isAutoSavePaused = useCallback((filePath: string | null) => {
     for (const pausedPath of autoSavePausesRef.current.values()) {
       if (pausedPath === filePath) return true;
@@ -146,7 +158,7 @@ export function useFileState(tabs?: TabOwners) {
   }, [getActiveTabId, recordDiskWrite, updateState]);
 
   const writeNamed = useCallback((
-    path: string, md: string, revision: number, automatic: boolean,
+    path: string, md: string, revision: number, automatic?: ScheduledSave,
   ): Promise<SaveOutcome> => {
     const owner = getActiveTabId?.();
     const load = owner ? getLoadRevision?.(owner) : stateRef.current.openCount;
@@ -154,7 +166,10 @@ export function useFileState(tabs?: TabOwners) {
       owner === getActiveTabId?.() && stateRef.current.filePath === path;
     if (picking.current.has(owner)) return Promise.resolve("superseded");
     return trackWrite(owner, queueFileWrite<SaveOutcome>(path, async () => {
-      if (!ownsRevision() || (automatic && isAutoSavePaused(path))) return "superseded";
+      if (!ownsRevision() || (automatic && (isAutoSavePaused(path) || scheduledSave.current !== automatic))) {
+        return "superseded";
+      }
+      if (automatic) clearAutoSave();
       if (isPathOpen?.(path, owner)) return "in-use";
       const current = stateRef.current;
       if (!current.isDirty) return "written"; // Clean Ctrl+S must not replace a newer disk version.
@@ -183,19 +198,25 @@ export function useFileState(tabs?: TabOwners) {
   ), []);
 
   const scheduleAutoSave = useCallback(
-    (revision: number, filePath: string | null, attempt = 0) => {
+    (revision: number, filePath: string | null, attempt = 0,
+      due = performance.now() + (attempt === 0 ? AUTO_SAVE_DELAY_MS : AUTO_SAVE_RETRY_DELAY_MS)) => {
       clearAutoSave();
-      if (!filePath || isAutoSavePaused(filePath)) return;
+      if (!filePath) return;
+      // Keep the edit's deadline even while a disk check has suspended its
+      // timer. A later edit or retry replaces this plan, including mid-read.
+      const plan = { revision, filePath, attempt, due };
+      scheduledSave.current = plan;
+      if (isAutoSavePaused(filePath)) return;
 
-      autoSaveTimerRef.current = setTimeout(async () => {
+      const run = async () => {
         const current = stateRef.current;
         if (
-          isAutoSavePaused(filePath) || contentRevisionRef.current !== revision ||
+          scheduledSave.current !== plan || isAutoSavePaused(filePath) || contentRevisionRef.current !== revision ||
           !current.isDirty || current.filePath !== filePath
         ) return;
         let outcome: SaveOutcome;
         try {
-          outcome = await writeNamed(filePath, markdownForSave(current), revision, true);
+          outcome = await writeNamed(filePath, markdownForSave(current), revision, plan);
         } catch (error) {
           console.error("[autosave] document remains unsaved", error);
           return;
@@ -208,7 +229,10 @@ export function useFileState(tabs?: TabOwners) {
         } else {
           console.error("[autosave] failed; document remains unsaved");
         }
-      }, attempt === 0 ? AUTO_SAVE_DELAY_MS : AUTO_SAVE_RETRY_DELAY_MS);
+      };
+      const remaining = Math.ceil(due - performance.now());
+      if (remaining <= 0) void run();
+      else autoSaveTimerRef.current = setTimeout(run, remaining);
     },
     [clearAutoSave, isAutoSavePaused, markdownForSave, writeNamed],
   );
@@ -217,28 +241,34 @@ export function useFileState(tabs?: TabOwners) {
   const pauseAutoSave = useCallback((): AutoSavePause => {
     const pause = { id: Symbol("autosave-pause"), filePath: stateRef.current.filePath };
     autoSavePausesRef.current.set(pause.id, pause.filePath);
-    clearAutoSave();
+    stopTimer();
     return pause;
-  }, [clearAutoSave]);
+  }, [stopTimer]);
 
   const resumeAutoSave = useCallback(
-    (pause: AutoSavePause) => {
+    (pause: AutoSavePause, mode: "restart" | "unchanged" = "restart") => {
       if (!autoSavePausesRef.current.delete(pause.id)) return;
       const current = stateRef.current;
-      if (
-        current.isDirty &&
-        current.filePath === pause.filePath &&
-        !isAutoSavePaused(current.filePath)
-      ) {
+      if (!current.isDirty || current.filePath !== pause.filePath) return;
+      if (mode === "unchanged") {
+        const plan = scheduledSave.current;
+        if (plan && plan.filePath === current.filePath && plan.revision === contentRevisionRef.current) {
+          scheduleAutoSave(plan.revision, plan.filePath, plan.attempt, plan.due);
+        }
+      } else {
+        // Actual user decisions (e.g. cancelling a close) get a fresh delay.
         scheduleAutoSave(contentRevisionRef.current, current.filePath);
       }
     },
-    [isAutoSavePaused, scheduleAutoSave],
+    [scheduleAutoSave],
   );
 
   const cancelAutoSavePause = useCallback((pause: AutoSavePause) => {
-    autoSavePausesRef.current.delete(pause.id);
-  }, []);
+    if (!autoSavePausesRef.current.delete(pause.id)) return;
+    if (pause.filePath === stateRef.current.filePath && !isAutoSavePaused(pause.filePath)) {
+      clearAutoSave();
+    }
+  }, [clearAutoSave, isAutoSavePaused]);
 
   const markDirty = useCallback(() => {
     const revision = ++contentRevisionRef.current;
@@ -349,7 +379,7 @@ export function useFileState(tabs?: TabOwners) {
     const revision = contentRevisionRef.current;
     const md = markdownForSave(snapshot);
     clearAutoSave();
-    const outcome = await writeNamed(snapshot.filePath, md, revision, false);
+    const outcome = await writeNamed(snapshot.filePath, md, revision);
     if (outcome === "failed" && stateRef.current.isDirty && contentRevisionRef.current === revision) {
       scheduleAutoSave(revision, snapshot.filePath);
     }

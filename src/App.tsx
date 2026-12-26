@@ -2187,11 +2187,11 @@ export function App() {
       ) return;
       autoSavePause = fileStateRef.current.pauseAutoSave();
     };
-    const resumeWatcherAutoSave = () => {
+    const resumeWatcherAutoSave = (mode: "restart" | "unchanged" = "restart") => {
       if (!autoSavePause) return;
       const pause = autoSavePause;
       autoSavePause = null;
-      fileStateRef.current.resumeAutoSave(pause);
+      fileStateRef.current.resumeAutoSave(pause, mode);
     };
     const cancelWatcherAutoSavePause = () => {
       if (!autoSavePause) return;
@@ -2377,7 +2377,7 @@ export function App() {
           pauseWatcherAutoSave();
           fileChangePromptCoordinatorRef.current.acquire(watcherOwner, retryCurrentCheck);
         } else {
-          resumeWatcherAutoSave();
+          resumeWatcherAutoSave("unchanged");
         }
         return;
       }

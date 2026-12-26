@@ -15,6 +15,7 @@ const writes: { path: string; content: string; expected: DiskVersion }[] = [];
 let picker: string | null;
 let beforeRead: ((path: string) => Promise<void> | undefined) | undefined;
 let onOpenFile: EventCallback<string> | undefined;
+let onDiskEvent: EventCallback<string> | undefined;
 let afterWrite: (() => Promise<void>) | undefined;
 let beforeWrite: (() => Promise<void>) | undefined;
 let beforePicker: (() => Promise<void>) | undefined;
@@ -35,6 +36,7 @@ beforeEach(() => {
   writes.length = 0;
   beforeRead = undefined;
   onOpenFile = undefined;
+  onDiskEvent = undefined;
   beforeWrite = afterWrite = beforePicker = undefined;
   const callbacks: EventCallback<string>[] = [];
   picker = null;
@@ -60,6 +62,9 @@ beforeEach(() => {
       if (args && "event" in args) {
         if (cmd === "plugin:event|listen" && args.event === "open-file-in-tab") {
           onOpenFile = callbacks[args.handler - 1];
+        }
+        if (cmd === "plugin:event|listen" && args.event === "file-changed-on-disk") {
+          onDiskEvent = callbacks[args.handler - 1];
         }
         return args.handler;
       }
@@ -331,6 +336,91 @@ function holdRead(path: string) {
 async function advance(ms: number) {
   await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 }
+
+describe("watcher and autosave deadlines", () => {
+  async function notify() {
+    await act(async () => {
+      onDiskEvent!({ event: "file-changed-on-disk", payload: A, id: 1 });
+    });
+  }
+
+  async function edit() {
+    await start("base");
+    await waitFor(() => expect(onDiskEvent).toBeDefined());
+    vi.useFakeTimers();
+    type("local");
+  }
+
+  it("keeps the original deadline across repeated identical notifications", async () => {
+    await edit();
+    for (let i = 0; i < 6; i++) {
+      await advance(4_900);
+      await notify();
+    }
+    await advance(599);
+    expect(writes).toHaveLength(0);
+    await advance(1);
+    expect(disk.get(A)).toBe("local");
+    expect(active()).not.toHaveClass("dirty");
+    await advance(31_000);
+    expect(writes).toHaveLength(1);
+  });
+
+  it.each([false, true])("waits for a late check before an overdue write (external change %s)", async changed => {
+    await edit();
+    await advance(29_000);
+    const gate = holdRead(A);
+    await notify();
+    await advance(5_000);
+    expect(writes).toHaveLength(0);
+    if (changed) disk.set(A, "outside");
+    await act(async () => gate.release());
+    await advance(1);
+    if (changed) {
+      expect(screen.getByText("File Changed on Disk")).toBeInTheDocument();
+      await advance(60_000);
+      expect(writes).toHaveLength(0);
+      expect(active()).toHaveClass("dirty");
+      expect(source().value).toBe("local");
+      expect(disk.get(A)).toBe("outside");
+    } else {
+      expect(disk.get(A)).toBe("local");
+      expect(writes).toHaveLength(1);
+    }
+  });
+
+  it("debounces from a newer edit made during a disk read", async () => {
+    await edit();
+    await advance(29_000);
+    const gate = holdRead(A);
+    await notify();
+    type("newer edit");
+    await advance(15_000);
+    await act(async () => gate.release());
+    await advance(14_999);
+    expect(writes).toHaveLength(0);
+    await advance(1);
+    expect(disk.get(A)).toBe("newer edit");
+  });
+
+  it("retains the five-second retry and the retry limit on unchanged events", async () => {
+    await edit();
+    beforeWrite = async () => { throw new Error("busy"); };
+    await advance(30_000);
+    for (let i = 1; i <= 3; i++) {
+      expect(writes).toHaveLength(i);
+      await advance(4_999);
+      await notify();
+      await advance(1);
+    }
+    expect(writes).toHaveLength(4);
+    await notify();
+    await advance(60_000);
+    expect(writes).toHaveLength(4);
+    expect(disk.get(A)).toBe("base");
+    expect(active()).toHaveClass("dirty");
+  });
+});
 
 describe("overlapping document operations", () => {
   it("adopts a published Save As destination without cleaning a later edit or autosaving over the original", async () => {

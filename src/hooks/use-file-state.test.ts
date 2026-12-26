@@ -355,6 +355,8 @@ describe("useFileState save ownership", () => {
     act(() => {
       pause = result.current.pauseAutoSave();
       result.current.cancelAutoSavePause(pause);
+      const check = result.current.pauseAutoSave();
+      result.current.resumeAutoSave(check, "unchanged");
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60_000);
