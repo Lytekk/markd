@@ -473,7 +473,13 @@ export function App() {
     fileTabs.registerIsClean,
   ]);
 
-  // Capture the saved-state doc whenever savedContent changes (open / save /
+  // A first save can append a final newline without modifying the
+  // editor or its undo history. Bind this exception to that disk version.
+  useEffect(() => {
+    if (editor && !fileState.isDirty) rememberSavedView(editHistoryRef.current, fileState.savedContent);
+  }, [editor, fileState.isDirty, fileState.savedContent, fileState.openCount, fileTabs.activeTabId]);
+
+  // Capture the saved-state doc whenever the baseline changes (open / save /
   // tab switch). When the editor currently HOLDS the saved state, share its
   // doc — reference lineage keeps doc.eq cheap on every revert check. When a
   // dirty tab arrives, the saved state is not in the editor, so reconstruct
@@ -482,9 +488,6 @@ export function App() {
     if (!editor) return;
     const { frontmatter, body } = splitFrontmatter(fileState.savedContent);
     savedFrontmatterRef.current = textareaText(frontmatter);
-    // A first save can append a final newline without modifying the
-    // editor or its undo history. Bind this exception to that disk version.
-    if (!fileState.isDirty) rememberSavedView(editHistoryRef.current, fileState.savedContent);
     // A clean rendered buffer IS the saved state — that is what clean means —
     // so share the editor's own doc without asking. Source mode is the exception
     // after a save because its textarea advances while the detached editor does not.
@@ -499,14 +502,16 @@ export function App() {
     // parse: the saved state genuinely is not in the editor then.
     // The rendered editor can be shared only when it is both visible and clean.
     // In Source mode it intentionally trails the textarea even after a save.
-    const savedDoc = fileState.isDirty || sourceModeRef.current
+    // Sample dirty state at load/publication. Typing the first character
+    // doesn't change the baseline and must not reparse the entire file.
+    const savedDoc = fileStateRef.current.isDirty || sourceModeRef.current
       ? parseSavedDoc(editor, body)
       : editor.state.doc;
     savedDocRef.current = savedDoc;
     // Reuse that authoritative saved document for the delta baseline instead
     // of parsing savedContent a second time in a separate effect.
     setStatsBaseline(savedDoc ? computeDocumentTextStats(savedDoc) : null);
-  }, [editor, fileState.savedContent, fileState.isDirty]);
+  }, [editor, fileState.savedContent, fileState.openCount, fileTabs.activeTabId]);
 
   // A parent move or Save As changes the base URL without a document load.
   useEffect(() => {

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EventCallback } from "@tauri-apps/api/event";
 import type { Editor } from "@tiptap/core";
 import type { DiskVersion } from "@/lib/file-system";
+import * as dirtyCheck from "@/lib/dirty-check";
 import { App } from "./App";
 
 // Exercise the actual app, tab hooks, dialogs, search, history and Markdown
@@ -156,6 +157,39 @@ it("never commits the departing Source text under a newly opened file's name", a
   await open(B);
   expect(source().value).toBe("draft B");
   expect(new Set(displayed)).toEqual(new Set(["draft B"]));
+});
+
+it("reuses the loaded baseline on the first edit but reparses a new Source save", async () => {
+  await start("# Original");
+  const parse = vi.spyOn(dirtyCheck, "parseSavedDoc");
+  try {
+    type("# New");
+    expect(active()).toHaveClass("dirty");
+    expect(parse).not.toHaveBeenCalled();
+    await key("s");
+    expect(disk.get(A)).toBe("# New");
+    expect(parse).toHaveBeenCalledWith(expect.anything(), "# New");
+    parse.mockClear();
+    type("# Original");
+    expect(active()).toHaveClass("dirty");
+    expect(parse).not.toHaveBeenCalled();
+    await key("z");
+    expect(source().value).toBe("# New");
+    expect(active()).not.toHaveClass("dirty");
+    await key("/");
+    expect(editor().getText()).toBe("New");
+    // Rendering the new Source text maps its selection through the parser.
+    // Measure the subsequent edit independently of that required conversion.
+    parse.mockClear();
+    await act(async () => { editor().commands.insertContent("!"); });
+    expect(active()).toHaveClass("dirty");
+    expect(parse).not.toHaveBeenCalled();
+    await act(async () => { editor().commands.undo(); });
+    await waitFor(() => expect(active()).not.toHaveClass("dirty"));
+    expect(editor().getText()).toBe("New");
+  } finally {
+    parse.mockRestore();
+  }
 });
 
 async function click(label: string) {
