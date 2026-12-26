@@ -59,6 +59,10 @@ export function normalizePathKey(path: string): string {
 
   if (!leadingUnc) return normalized.toLowerCase();
 
+  // Windows canonicalization retains both server names for the same WSL
+  // distro. Use one comparison key for opens, queues and subtree moves.
+  normalized = normalized.replace(/^\\\\wsl\$(?=\\)/i, "\\\\wsl.localhost");
+
   // `\\server\share\rest`: Windows resolves the server and share names
   // case-insensitively, but everything below them belongs to the remote
   // filesystem — a WSL or Samba export can hold both Notes.md and notes.md, and

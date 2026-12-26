@@ -48,6 +48,10 @@ describe("pathAfterRename", () => {
     ["\\\\host\\share\\old\\a.md", "\\\\host\\Share\\Old", "\\\\host\\Share\\new", null],
     ["/old/Sub\\name.md", "/old", "/new", "/new/Sub\\name.md"],
     ["/old\\different/a.md", "/old", "/new", null],
+    [
+      "\\\\wsl$\\Ubuntu\\Old\\Sub\\A.md", "\\\\wsl.localhost\\Ubuntu\\Old",
+      "\\\\wsl.localhost\\Ubuntu\\Moved", "\\\\wsl.localhost\\Ubuntu\\Moved\\Sub\\A.md",
+    ],
     ["/Old/a.md", "/old", "/new", null],
     [null, "/old", "/new", null],
   ])("maps %s relative to %s", (path, from, to, result) => {

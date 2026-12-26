@@ -73,7 +73,9 @@ bits. It never chmods the document. New files use the destination defaults.
 watcher unit tests and `tests/windows/run.ps1` exercise ownership, conflicts,
 nested moves, metadata and the autosave deadline. The Windows host uses a
 private profile and scripted picker. Its optional `-WslTempDirectory` run
-also checks the Linux mode. These checks do not establish preservation of
+also checks the Linux mode and opens a child via both WSL server names.
+`path-identity.ts` compares `\\wsl$` and `\\wsl.localhost` as aliases,
+keeping case significant below the distro. These checks do not establish preservation of
 all extended attributes, timestamps, compression, auditing or concurrent
 metadata changes. External folder moves are outside the sidebar protocol.
 Symlink and reparse-point components remain unsupported.

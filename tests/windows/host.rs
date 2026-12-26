@@ -67,6 +67,21 @@ fn fixture(
             std::fs::write(root.file(41), "original A").unwrap();
             std::fs::write(root.file(42), "original B").unwrap();
         }
+        "reopen-wsl-alias" => {
+            // The two standard WSL server names present the same distro.
+            // Open via one spelling and rename its parent via the other.
+            let (from, to) = if path.starts_with(r"\\wsl$\") {
+                (r"\\wsl$\", r"\\wsl.localhost\")
+            } else {
+                (r"\\wsl.localhost\", r"\\wsl$\")
+            };
+            assert!(path.starts_with(from));
+            let alias = PathBuf::from(path.replacen(from, to, 1));
+            let granted = grant_file_access(&app, &alias).unwrap();
+            let display = file_ops::display_path(&granted);
+            app.emit("open-file-in-tab", display.to_str().unwrap())
+                .unwrap();
+        }
         "open" | "reopen" | "outside" => {
             if action != "reopen" {
                 std::fs::write(&file, text).unwrap();

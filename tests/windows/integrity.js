@@ -164,7 +164,12 @@
     expect(source().value, "changed", "metadata fixture reopened");
 
     await call(41, "children");
-    await open(41);
+    if (wsl) {
+      await call(41, "reopen-wsl-alias");
+      await wait(() => active(41) && source()?.value === "original A", "open WSL alias");
+    } else {
+      await open(41);
+    }
     await input(source(), "draft A");
     await open(42);
     await input(source(), "draft B");
@@ -205,6 +210,13 @@
       expect(source().value, id === 41 ? "draft A" : "draft B", "reopened moved child");
     }
     expect(prompt(), "", "no stale deletion or change prompt");
+    if (wsl) {
+      await call(43, "reopen-wsl-alias");
+      await wait(() => active(41), "reactivate moved child by alias");
+      expect(document.querySelectorAll('.markd-tab[title$="case41.md"]').length, 1, "single WSL owner");
+      await call(44, "reopen");
+      await wait(() => active(42), "reactivate second child");
+    }
 
     const mod = { ctrlKey: true };
     const shifted = { ...mod, shiftKey: true };
