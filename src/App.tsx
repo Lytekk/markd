@@ -5,7 +5,7 @@ import { sourceSelectionForSnapshot, renderedStateForSnapshot } from "@/lib/edit
 import { captureModeScroll, restoreModeScroll, modeScroller, sourceBlockOffsets, type ModeScrollAnchor } from "@/lib/mode-scroll";
 import { createEditHistory, recordSourceEdit, recordRenderedEdit, attachRenderedState, travelEditHistory, matchesSavedView, rememberSavedView, type EditHistory } from "@/lib/edit-history";
 import type { EditorState } from "@tiptap/pm/state";
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import type { Node as PMNode } from "@tiptap/pm/model";
 import { useEditor } from "@tiptap/react";
 import type { JSONContent } from "@tiptap/core";
@@ -143,12 +143,15 @@ export function App() {
   const [findReplaceShowReplace, setFindReplaceShowReplace] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [tabSwitcherOpen, setTabSwitcherOpen] = useState(false);
-  const [snippetPickerOpen, setSnippetPickerOpen] = useState(false);
+  const [snippetTarget, setSnippetTarget] = useState<{
+    tabId: string;
+    history: EditHistory;
+    snapshot: EditHistory["current"];
+    range: TextRange | null;
+  } | null>(null);
   const [snippetManagerOpen, setSnippetManagerOpen] = useState(false);
   const [snippetManagerAdd, setSnippetManagerAdd] = useState(false);
   const { snippets, addSnippet, updateSnippet, deleteSnippet, resetSnippets } = useSnippets();
-  // Source-mode caret captured at Ctrl+Space (before the picker steals focus).
-  const sourceCaretRef = useRef<{ start: number; end: number } | null>(null);
   const [sourceMode, setSourceMode] = useState(false);
   const [sourceMarkdown, setSourceMarkdown] = useState("");
   // Markdown captured when entering source mode, to detect a no-op toggle.
@@ -865,14 +868,14 @@ export function App() {
     offsets: number[];
     anchor: ModeScrollAnchor;
   } | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const pending = pendingModeScrollRef.current;
     pendingModeScrollRef.current = null;
     if (!editor || !pending || pending.tabId !== fileTabs.activeTabId || pending.source !== sourceMode) return;
-    // Both editor components remount on a mode change. Restore after the new
-    // DOM mounts and source autofocus settles; cancel if another tab/mode wins.
+    // Give the new surface focus as it mounts. Only layout needs the next
+    // frame: a palette or a search field may own typing by then.
+    if (!sourceMode && !isModalOpen()) editor.view.focus();
     const frame = requestAnimationFrame(() => {
-      if (!sourceMode) editor.view.focus();
       restoreModeScroll(editor, sourceMode, pending.offsets, pending.anchor);
     });
     return () => cancelAnimationFrame(frame);
@@ -974,10 +977,11 @@ export function App() {
       travelEditHistory(history, redo);
       tr.setMeta("preventDispatch", true);
       handleSourceMarkdownChange(target.text);
+      const ta = document.querySelector<HTMLTextAreaElement>(".markd-source-textarea");
+      ta?.focus({ preventScroll: true });
       requestAnimationFrame(() => {
         if (editHistoryRef.current !== history || history.current !== target || !sourceModeRef.current) return;
-        const ta = document.querySelector<HTMLTextAreaElement>(".markd-source-textarea");
-        if (ta) { ta.focus({ preventScroll: true }); revealRange(ta, target); }
+        if (ta?.isConnected) revealRange(ta, target);
       });
     } else {
       const restored = renderedStateForSnapshot(ed, target);
@@ -999,9 +1003,9 @@ export function App() {
     recordSourceEdit(history, result.text, result.start, result.end);
     handleSourceMarkdownChange(result.text);
     const snapshot = history.current;
+    ta.focus({ preventScroll: true });
     requestAnimationFrame(() => {
       if (history !== editHistoryRef.current || snapshot !== history.current || !ta.isConnected) return;
-      ta.focus({ preventScroll: true });
       revealRange(ta, result);
     });
   }, [handleSourceMarkdownChange]);
@@ -1011,37 +1015,51 @@ export function App() {
     else rendered();
   };
 
-  // Insert a snippet body at the caret. Rendered mode routes through the
-  // caret-safe snippet-insert helper; source mode splices the raw text into the
-  // textarea at the captured (or live, blur-retained) caret and restores it.
+  // Both launch paths capture their own selection. Canceling the picker
+  // drops the whole target, including its range. A native open or reload
+  // can replace the active buffer while the picker is still on screen.
+  const openSnippetPicker = useCallback(() => {
+    const history = editHistoryRef.current;
+    const ta = document.querySelector<HTMLTextAreaElement>(".markd-source-textarea");
+    if (sourceModeRef.current && !ta) return;
+    setSnippetTarget({
+      tabId: fileTabsRef.current.getActiveTabId(), history, snapshot: history.current,
+      range: ta ? { start: ta.selectionStart, end: ta.selectionEnd } : null,
+    });
+  }, []);
+
+  const snippetIsCurrent = useCallback(() => !!snippetTarget &&
+    snippetTarget.tabId === fileTabsRef.current.getActiveTabId() &&
+    snippetTarget.history === editHistoryRef.current &&
+    snippetTarget.snapshot === editHistoryRef.current.current &&
+    !!snippetTarget.range === sourceModeRef.current, [snippetTarget]);
+
+  useEffect(() => {
+    if (snippetTarget && !snippetIsCurrent()) setSnippetTarget(null);
+  }, [snippetTarget, snippetIsCurrent, fileTabs.activeTabId, fileState.openCount, sourceMode, sourceMarkdown]);
+
   const insertSnippet = useCallback(
     (body: string) => {
-      if (sourceMode) {
-        const live = document.querySelector(".markd-source-textarea") as HTMLTextAreaElement | null;
-        const sel =
-          sourceCaretRef.current ??
-          (live
-            ? { start: live.selectionStart, end: live.selectionEnd }
-            : { start: sourceMarkdown.length, end: sourceMarkdown.length });
+      if (!snippetTarget || !snippetIsCurrent()) return;
+      if (snippetTarget.range) {
+        const sel = snippetTarget.range;
+        const ta = document.querySelector<HTMLTextAreaElement>(".markd-source-textarea");
+        if (!ta) return;
         const { text: next, caret: caretPos } = spliceSnippetText(sourceMarkdown, sel.start, sel.end, body);
         const history = editHistoryRef.current;
         recordSourceEdit(history, next, caretPos);
         handleSourceMarkdownChange(next);
         const snapshot = history.current;
+        ta.focus({ preventScroll: true });
         requestAnimationFrame(() => {
           if (editHistoryRef.current !== history || history.current !== snapshot || !sourceModeRef.current) return;
-          const t = document.querySelector(".markd-source-textarea") as HTMLTextAreaElement | null;
-          if (t) {
-            t.focus();
-            revealRange(t, { start: caretPos, end: caretPos });
-          }
+          if (ta.isConnected) revealRange(ta, { start: caretPos, end: caretPos });
         });
       } else if (editor) {
         insertSnippetIntoEditor(editor, body);
       }
-      sourceCaretRef.current = null;
     },
-    [sourceMode, sourceMarkdown, editor, handleSourceMarkdownChange],
+    [snippetTarget, snippetIsCurrent, sourceMarkdown, editor, handleSourceMarkdownChange],
   );
 
   // Ref mirror so the search backend (created once per mode/tab) routes
@@ -1172,7 +1190,8 @@ export function App() {
       ? renderSourceHtml(editor, splitFrontmatter(sourceMarkdown).body) ?? editor.getHTML()
       : editor.getHTML();
     try {
-      await exportAsHtml(html, fileState.fileName, fileTabsRef.current.isPathOpen);
+      await fileStateRef.current.trackWrite(undefined,
+        exportAsHtml(html, fileState.fileName, fileTabsRef.current.isPathOpen));
     } catch {
       await messageModal("The HTML export could not be saved.", {
         title: "Export Failed",
@@ -1860,8 +1879,10 @@ export function App() {
       const text = snapshot.text.slice(0, start) + `[${label}](${url})` + snapshot.text.slice(end);
       recordSourceEdit(history, text, start + 1, start + 1 + label.length);
       handleSourceMarkdownChangeRef.current(text);
+      const linked = history.current;
+      ta.focus({ preventScroll: true });
       requestAnimationFrame(() => {
-        if (ta.isConnected && history === editHistoryRef.current) { ta.focus({ preventScroll: true }); revealRange(ta, history.current); }
+        if (ta.isConnected && history === editHistoryRef.current && history.current === linked) revealRange(ta, linked);
       });
       return;
     }
@@ -2100,16 +2121,10 @@ export function App() {
             resetZoom();
             break;
           case "snippet":
-            // Ctrl+Space: snippet picker. Guard IME composition (Ctrl+Space also
-            // toggles some input methods) so we don't fight it. Capture the source
-            // textarea caret now, before the picker steals focus.
+            // Ctrl+Space also toggles some input methods.
             if (e.isComposing) break;
             e.preventDefault();
-            {
-              const ta = document.querySelector(".markd-source-textarea") as HTMLTextAreaElement | null;
-              sourceCaretRef.current = ta ? { start: ta.selectionStart, end: ta.selectionEnd } : null;
-            }
-            setSnippetPickerOpen((o) => !o);
+            openSnippetPicker();
             break;
           case "link":
             e.preventDefault();
@@ -2162,6 +2177,7 @@ export function App() {
     zoomOut,
     resetZoom,
     handleEditLink,
+    openSnippetPicker,
   ]);
 
   // Ctrl+MouseWheel zoom
@@ -3060,15 +3076,15 @@ export function App() {
         onClose={() => setTabSwitcherOpen(false)}
       />
       <SnippetPicker
-        open={snippetPickerOpen}
+        open={!!snippetTarget}
         snippets={snippets}
         onInsert={insertSnippet}
         onManage={() => {
-          setSnippetPickerOpen(false);
+          setSnippetTarget(null);
           setSnippetManagerAdd(true); // picker → land on the add form
           setSnippetManagerOpen(true);
         }}
-        onClose={() => setSnippetPickerOpen(false)}
+        onClose={() => setSnippetTarget(null)}
       />
       <SnippetManager
         open={snippetManagerOpen}
@@ -3087,7 +3103,7 @@ export function App() {
           { id: "new", label: "New File", hint: shortcut("newFile"), keywords: "create blank", run: handleNewTab },
           { id: "new-tab", label: "New Tab", hint: shortcut("newTab"), run: handleNewTab },
           { id: "switch-tab", label: "Switch Tab…", hint: shortcut("switchTab"), keywords: "go to file quick open buffer change", run: () => setTabSwitcherOpen(true) },
-          { id: "insert-snippet", label: "Insert Snippet…", hint: shortcut("snippet"), keywords: "template shortcut macro abbreviation typed", run: () => setSnippetPickerOpen(true) },
+          { id: "insert-snippet", label: "Insert Snippet…", hint: shortcut("snippet"), keywords: "template shortcut macro abbreviation typed", run: openSnippetPicker },
           { id: "manage-snippets", label: "Manage Snippets…", keywords: "customize edit add delete snippet template shortcut", run: () => { setSnippetManagerAdd(false); setSnippetManagerOpen(true); } },
           { id: "open", label: "Open File…", hint: shortcut("open"), keywords: "load", run: handleOpenFile },
           { id: "open-folder", label: "Open Folder…", keywords: "directory workspace", run: fileState.handleOpenFolder },

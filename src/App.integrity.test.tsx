@@ -247,6 +247,28 @@ describe("updater exit protection", () => {
     expect(writes).toHaveLength(0);
   });
 
+  it("waits for an HTML export started during an update download", async () => {
+    await start("export this");
+    const download = pending();
+    const writing = pending();
+    picker = "C:\\fixtures\\export.html";
+    beforeWrite = () => writing.promise;
+    const calls = await chooseInstall(download.promise.then(() => 21));
+    fireEvent.click(screen.getByText("File"));
+    fireEvent.click(screen.getByText("Export as HTML…"));
+    await waitFor(() => expect(writes[0]?.path).toBe(picker));
+    try {
+      await act(async () => download.release());
+      expect(calls).toEqual(["check", "download"]);
+      expect(screen.getByText("Update Postponed")).toBeInTheDocument();
+      await click("OK");
+    } finally {
+      await act(async () => writing.release());
+    }
+    expect(disk.get(picker)).toContain("export this");
+    expect(await chooseInstall()).toEqual(["check", "download", "install"]);
+  });
+
   it("blocks an in-flight write even after undo returns to the disk text", async () => {
     await start("disk");
     const gate = pending();
@@ -341,6 +363,73 @@ describe("application shortcuts with editor focus", () => {
     expect(replacement).toHaveFocus();
     fireEvent.keyDown(replacement, { key: "Escape" });
     expect(source()).toHaveFocus();
+  });
+
+  it("keeps the palette focused when it opens before the mode switch frame", async () => {
+    await start("alpha");
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) => frames.push(fn));
+    await key("/");
+    await key("p", true);
+    const palette = screen.getByPlaceholderText("Type a command…");
+    expect(palette).toHaveFocus();
+    await act(async () => { frames.splice(0).forEach(fn => fn(performance.now())); });
+    expect(palette).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(palette).not.toBeInTheDocument();
+    expect(editor().view.dom).toHaveFocus();
+    expect(active()).not.toHaveClass("dirty");
+  });
+
+  it("does not give a deferred Source undo focus over the snippet picker", async () => {
+    await start("alpha");
+    type("bravo");
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) => frames.push(fn));
+    await key("z");
+    await key(" ");
+    const picker = screen.getByPlaceholderText("Insert a snippet…");
+    await act(async () => { frames.splice(0).forEach(fn => fn(performance.now())); });
+    expect(picker).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(source()).toHaveFocus();
+    expect(source().value).toBe("alpha");
+  });
+
+  it("uses the new tab's selection after canceling a previous Source snippet", async () => {
+    await start("alpha");
+    source().setSelectionRange(0, 5);
+    await key(" ");
+    fireEvent.keyDown(screen.getByPlaceholderText("Insert a snippet…"), { key: "Escape" });
+    disk.set(B, "BRAVO tail");
+    await open(B);
+    source().focus();
+    source().setSelectionRange(10, 10);
+    await key("p", true);
+    const commands = screen.getByPlaceholderText("Type a command…");
+    fireEvent.change(commands, { target: { value: "insert snippet" } });
+    fireEvent.keyDown(commands, { key: "Enter" });
+    const picker = screen.getByPlaceholderText("Insert a snippet…");
+    fireEvent.change(picker, { target: { value: "h1" } });
+    fireEvent.keyDown(picker, { key: "Enter" });
+    await key("s");
+    await waitFor(() => expect(disk.get(B)).toBe("BRAVO tail# "));
+    expect(disk.get(A)).toBe("alpha");
+  });
+
+  it.each(["Rich", "Source"])("invalidates an open %s snippet on a native tab switch", async mode => {
+    await start("original");
+    if (mode === "Rich") await key("/");
+    await key(" ");
+    const picker = screen.getByPlaceholderText("Insert a snippet…");
+    disk.set(B, "new file");
+    await act(async () => { onOpenFile?.({ event: "open-file-in-tab", id: 2, payload: B }); });
+    await waitFor(() => expect(active().title).toBe(B));
+    expect(picker).not.toBeInTheDocument();
+    if (mode === "Rich") await key("/");
+    expect(source().value).toBe("new file");
+    expect(active()).not.toHaveClass("dirty");
+    expect(writes).toHaveLength(0);
   });
 
   it.each(["Rich", "Source"])("closes immediately after undo to disk in %s without a stale dirty prompt", async mode => {

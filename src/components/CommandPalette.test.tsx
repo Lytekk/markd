@@ -72,6 +72,16 @@ describe("CommandPalette", () => {
     expect(runs.new).not.toHaveBeenCalled();
   });
 
+  it("keeps Tab and Shift+Tab on the only input in the modal listbox", () => {
+    const { commands } = makeCommands();
+    render(<CommandPalette open commands={commands} onClose={vi.fn()} />);
+    const input = screen.getByRole("combobox");
+    for (const shiftKey of [false, true]) {
+      expect(fireEvent.keyDown(input, { key: "Tab", shiftKey })).toBe(false);
+      expect(input).toHaveFocus();
+    }
+  });
+
   it("shows an empty-state message when nothing matches", () => {
     const { commands } = makeCommands();
     render(<CommandPalette open commands={commands} onClose={vi.fn()} />);

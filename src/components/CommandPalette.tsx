@@ -84,6 +84,11 @@ export function CommandPalette({
     if (e.key === "Escape") {
       e.preventDefault();
       close();
+    } else if (e.key === "Tab") {
+      // The input is the modal's only tab stop. A scrollable list can be
+      // focusable in Chromium, and reverse tabbing can reach the status bar.
+      e.preventDefault();
+      inputRef.current?.focus({ preventScroll: true });
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
       setSelected((s) => Math.min(s + 1, filtered.length - 1));
