@@ -173,6 +173,24 @@ by TipTap and `sourceShortcut`. The formatting tests exercise both with
 the listed chords. For new shortcuts, check for a second action in the
 focused editor before the event reaches the window.
 
+The command palette, tab switcher and snippet picker return focus to their
+invoker before running a selection. Closing Find or Replace returns focus to
+the current editing surface. A history restore settles both the file and tab
+dirty flags synchronously, including restores that change only raw Markdown.
+Ordinary Rich typing still uses a delayed comparison.
+
+Outline movement swaps complete same-level sibling sections. Positions
+identify document locations, so the keyboard target follows the moved row
+through the reorder. Collapsed descendants count toward the move. Source
+mode remains navigation-only. For a whole-block swap, Markd moves the
+original Markdown ranges and checks that they parse to the expected document.
+Ambiguous block mappings use the normal source projection.
+
+Windows update installation can exit without a window close event. Markd
+checks for unsaved tabs and pending file operations before downloading and
+again before handing the package to the installer. A postponed update can
+be retried from Help after the work is saved.
+
 These presentation rules are load-bearing because they determine whether active
 content and controls remain reachable as tabs, tables, sidebar state, and window
 width change.
