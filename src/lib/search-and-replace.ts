@@ -1,6 +1,6 @@
-import { Extension, type Editor } from "@tiptap/core";
-import { buildSearchRegex } from "@/lib/text-search";
-import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { Extension, type Command, type CommandProps, type Editor } from "@tiptap/core";
+import { buildSearchRegex, matchingRanges, REPLACE_ALL_META, validReplacement, type Replacement } from "@/lib/text-search";
+import { Plugin, PluginKey, TextSelection, type Transaction } from "@tiptap/pm/state";
 import { Node as PmNode } from "@tiptap/pm/model";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 
@@ -9,13 +9,10 @@ export interface SearchResult {
   to: number;
 }
 
-export interface SearchState {
+export interface SearchState extends SearchOptions {
+  active: boolean;
   results: SearchResult[];
   currentIndex: number;
-  searchTerm: string;
-  caseSensitive: boolean;
-  useRegex: boolean;
-  wholeWord: boolean;
   regexError: string | null;
 }
 
@@ -26,9 +23,20 @@ export interface SearchOptions {
   wholeWord: boolean;
 }
 
-const searchPluginKey = new PluginKey("searchAndReplace");
+interface SearchPluginState {
+  search: SearchState;
+  decorations: DecorationSet;
+}
 
-function scrollToMatch(editor: { view: { coordsAtPos: (pos: number) => { top: number; bottom: number; left: number; right: number }; domAtPos: (pos: number) => { node: Node; offset: number }; dom: HTMLElement } }, match: SearchResult) {
+interface SearchMeta {
+  search: SearchState;
+  doc: PmNode;
+  reveal: boolean;
+}
+
+export const searchPluginKey = new PluginKey<SearchPluginState>("searchAndReplace");
+
+function scrollToMatch(editor: Editor, match: SearchResult) {
   const coords = editor.view.coordsAtPos(match.from);
   const scrollEl = editor.view.dom.closest('.markd-editor-scroll');
   if (scrollEl) {
@@ -50,48 +58,29 @@ export function findMatches(
 ): { results: SearchResult[]; error: string | null } {
   if (!opts.searchTerm) return { results: [], error: null };
 
-  const chars: string[] = [];
-  const posMap: number[] = [];
-  let prevEnd = -1;
-
-  doc.descendants((node, pos) => {
-    if (node.isText && node.text) {
-      const t = node.text;
-      if (prevEnd >= 0 && pos > prevEnd) {
-        chars.push("\n");
-        posMap.push(-1);
-      }
-      for (let i = 0; i < t.length; i++) {
-        chars.push(t.charAt(i));
-        posMap.push(pos + i);
-      }
-      prevEnd = pos + t.length;
-    }
-  });
-
-  const haystack = chars.join("");
-  const results: SearchResult[] = [];
-
-  // Shared with the source-mode textarea backend — one builder, one meaning
-  // of "a match" across both modes (text-search.ts).
   const { regex, error } = buildSearchRegex(opts);
   if (!regex) return { results: [], error };
 
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(haystack)) !== null) {
-    const idx = match.index;
-    const len = match[0].length;
-    if (len === 0) {
-      regex.lastIndex++;
-      continue;
+  // Adjacent text (including mark changes) maps one-to-one to PM positions.
+  // End the run at every gap. No match can consume an atom, hard break or
+  // block boundary, and whitespace quantifiers cannot swallow the next run.
+  const results: SearchResult[] = [];
+  let text = "";
+  let from = 0;
+  const flush = () => {
+    if (!text) return;
+    for (const range of matchingRanges(text, regex)) {
+      results.push({ from: from + range.start, to: from + range.end });
     }
-    const from = posMap[idx]!;
-    const to = posMap[idx + len - 1]!;
-    if (from >= 0 && to >= 0) {
-      results.push({ from, to: to + 1 });
-    }
-  }
-
+    text = "";
+  };
+  doc.descendants((node, pos) => {
+    if (!node.isText) return !node.isAtom;
+    if (pos !== from + text.length) flush();
+    if (!text) from = pos;
+    text += node.text;
+  });
+  flush();
   return { results, error: null };
 }
 
@@ -119,6 +108,8 @@ function createDecorations(
 declare module "@tiptap/core" {
   interface Commands<ReturnType> {
     searchAndReplace: {
+      setSearchOptions: (opts: SearchOptions) => ReturnType;
+      refreshSearch: () => ReturnType;
       setSearchTerm: (term: string) => ReturnType;
       setCaseSensitive: (caseSensitive: boolean) => ReturnType;
       setUseRegex: (useRegex: boolean) => ReturnType;
@@ -135,270 +126,176 @@ declare module "@tiptap/core" {
   }
 }
 
+function initialSearch(): SearchState {
+  return {
+    active: false, searchTerm: "", caseSensitive: false, useRegex: false, wholeWord: false,
+    results: [], currentIndex: -1, regexError: null,
+  };
+}
+
+function searchDocument(doc: PmNode, opts: SearchOptions, index = 0): SearchState {
+  const { results, error } = findMatches(doc, opts);
+  return {
+    ...opts, active: !!opts.searchTerm, results, regexError: error,
+    currentIndex: results.length ? Math.max(0, Math.min(index, results.length - 1)) : -1,
+  };
+}
+
+function setSearch(tr: Transaction, search: SearchState, reveal = false) {
+  tr.setMeta(searchPluginKey, { doc: tr.doc, search, reveal } satisfies SearchMeta);
+}
+
+// A preceding chained command may have changed the query or the document.
+// Only reuse ranges computed against this exact immutable PM document.
+function currentSearch({ tr, state }: CommandProps): SearchState {
+  const pending: SearchMeta | undefined = tr.getMeta(searchPluginKey);
+  const search = pending?.search ?? searchPluginKey.getState(state)!.search;
+  return search.active && (pending?.doc ?? tr.before) !== tr.doc
+    ? searchDocument(tr.doc, search, search.currentIndex)
+    : search;
+}
+
+function configure(options: Partial<SearchOptions>): Command {
+  return props => {
+    if (props.dispatch) {
+      const opts = { ...currentSearch(props), ...options };
+      setSearch(props.tr, searchDocument(props.tr.doc, opts), true);
+    }
+    return true;
+  };
+}
+
+function navigate(direction: number, resume = false): Command {
+  return props => {
+    const { tr, dispatch } = props;
+    let search = currentSearch(props);
+    if (resume && !search.active && search.searchTerm) {
+      search = searchDocument(tr.doc, search);
+      if (dispatch) setSearch(tr, search);
+    }
+    const count = search.results.length;
+    if (!count) return false;
+    if (dispatch) {
+      const currentIndex = (search.currentIndex + direction + count) % count;
+      tr.setSelection(TextSelection.create(tr.doc, search.results[currentIndex]!.from));
+      setSearch(tr, { ...search, currentIndex }, true);
+    }
+    return true;
+  };
+}
+
+function replaceMatches(replacement: string, all: boolean): Command {
+  return props => {
+    const { tr, dispatch } = props;
+    const { results, currentIndex } = currentSearch(props);
+    if (!results[currentIndex] || !validReplacement(replacement)) return false;
+    if (!dispatch) return true;
+
+    // Use the command manager's transaction exclusively. Each range is in
+    // the original doc's coordinates, so edit right to left exactly once.
+    const first = all ? 0 : currentIndex;
+    const last = all ? results.length - 1 : currentIndex;
+    // Keep a bounded set of the literal matches for source projection.
+    // Never run the user's regular expression over hidden Markdown syntax.
+    const spellings = new Set<string>();
+    let budget = 4096;
+    for (let i = last; i >= first; i--) {
+      const { from, to } = results[i]!;
+      const deleted = tr.doc.textBetween(from, to);
+      if (deleted === replacement) continue;
+      if (all && budget >= 0 && !spellings.has(deleted)) {
+        budget -= deleted.length;
+        if (budget >= 0) spellings.add(deleted);
+      }
+      // Pending typing marks belong to the caret. insertText must inherit
+      // marks at the match instead, or a caret toggle can strip a link.
+      if (tr.storedMarks) tr.setStoredMarks(null);
+      tr.insertText(replacement, from, to);
+      tr.setMeta("uiEvent", "replace");
+      if (!all) tr.setSelection(TextSelection.create(tr.doc, from + replacement.length));
+    }
+    if (budget >= 0 && spellings.size) {
+      tr.setMeta(REPLACE_ALL_META, {
+        spellings: Array.from(spellings).sort((a, b) => b.length - a.length), inserted: replacement,
+      } satisfies Replacement);
+    }
+    return true;
+  };
+}
+
 export const SearchAndReplace = Extension.create({
   name: "searchAndReplace",
 
-  addStorage() {
+  addCommands() {
     return {
-      results: [] as SearchResult[],
-      currentIndex: 0,
-      searchTerm: "",
-      caseSensitive: false,
-      useRegex: false,
-      wholeWord: false,
-      regexError: null,
-    } satisfies SearchState;
+      setSearchOptions: configure,
+      setSearchTerm: searchTerm => configure({ searchTerm }),
+      setCaseSensitive: caseSensitive => configure({ caseSensitive }),
+      setUseRegex: useRegex => configure({ useRegex }),
+      setWholeWord: wholeWord => configure({ wholeWord }),
+      refreshSearch: () => props => {
+        const search = currentSearch(props);
+        if (!search.active) return false;
+        if (props.dispatch) {
+          setSearch(props.tr, searchDocument(props.tr.doc, search, search.currentIndex));
+        }
+        return true;
+      },
+      nextMatch: () => navigate(1),
+      previousMatch: () => navigate(-1),
+      findNext: () => navigate(1, true),
+      findPrevious: () => navigate(-1, true),
+      replaceCurrentMatch: replacement => replaceMatches(replacement, false),
+      replaceAllMatches: replacement => replaceMatches(replacement, true),
+      clearDecorations: () => props => {
+        if (props.dispatch) setSearch(props.tr, {
+          ...currentSearch(props), active: false, results: [], currentIndex: -1, regexError: null,
+        });
+        return true;
+      },
+      clearSearch: () => ({ tr, dispatch }) => {
+        if (dispatch) setSearch(tr, initialSearch());
+        return true;
+      },
+    };
   },
 
-  addCommands() {
-    const getOpts = (storage: SearchState): SearchOptions => ({
-      searchTerm: storage.searchTerm,
-      caseSensitive: storage.caseSensitive,
-      useRegex: storage.useRegex,
-      wholeWord: storage.wholeWord,
-    });
-
-    const runSearch = (editor: Editor, storage: SearchState) => {
-      const { results, error } = findMatches(editor.state.doc, getOpts(storage));
-      storage.results = results;
-      storage.regexError = error;
-      storage.currentIndex = results.length > 0 ? 0 : -1;
-      editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true));
-      const first = results[0];
-      if (first) {
-        scrollToMatch(editor, first);
-      }
-    };
-
-    return {
-      setSearchTerm:
-        (term: string) =>
-        ({ editor }) => {
-          editor.storage.searchAndReplace.searchTerm = term;
-          runSearch(editor, editor.storage.searchAndReplace as SearchState);
-          return true;
-        },
-
-      setCaseSensitive:
-        (caseSensitive: boolean) =>
-        ({ editor }) => {
-          editor.storage.searchAndReplace.caseSensitive = caseSensitive;
-          runSearch(editor, editor.storage.searchAndReplace as SearchState);
-          return true;
-        },
-
-      setUseRegex:
-        (useRegex: boolean) =>
-        ({ editor }: { editor: Editor }) => {
-          editor.storage.searchAndReplace.useRegex = useRegex;
-          runSearch(editor, editor.storage.searchAndReplace as SearchState);
-          return true;
-        },
-
-      setWholeWord:
-        (wholeWord: boolean) =>
-        ({ editor }: { editor: Editor }) => {
-          editor.storage.searchAndReplace.wholeWord = wholeWord;
-          runSearch(editor, editor.storage.searchAndReplace as SearchState);
-          return true;
-        },
-
-      nextMatch:
-        () =>
-        ({ editor }) => {
-          const storage = editor.storage.searchAndReplace as SearchState;
-          if (storage.results.length === 0) return false;
-          storage.currentIndex =
-            (storage.currentIndex + 1) % storage.results.length;
-          editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true));
-          const match = storage.results[storage.currentIndex];
-          if (match) {
-            editor.commands.setTextSelection(match.from);
-            scrollToMatch(editor, match);
-          }
-          return true;
-        },
-
-      previousMatch:
-        () =>
-        ({ editor }) => {
-          const storage = editor.storage.searchAndReplace as SearchState;
-          if (storage.results.length === 0) return false;
-          storage.currentIndex =
-            (storage.currentIndex - 1 + storage.results.length) %
-            storage.results.length;
-          editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true));
-          const match = storage.results[storage.currentIndex];
-          if (match) {
-            editor.commands.setTextSelection(match.from);
-            scrollToMatch(editor, match);
-          }
-          return true;
-        },
-
-      replaceCurrentMatch:
-        (replacement: string) =>
-        ({ editor }) => {
-          const storage = editor.storage.searchAndReplace as SearchState;
-          if (storage.results.length === 0 || storage.currentIndex < 0)
-            return false;
-          const match = storage.results[storage.currentIndex];
-          if (!match) return false;
-
-          editor
-            .chain()
-            .focus()
-            .insertContentAt({ from: match.from, to: match.to }, replacement)
-            .run();
-
-          const { results: newResults } = findMatches(
-            editor.state.doc,
-            getOpts(storage),
-          );
-          storage.results = newResults;
-          storage.currentIndex =
-            newResults.length > 0
-              ? Math.min(storage.currentIndex, newResults.length - 1)
-              : -1;
-          editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true));
-          return true;
-        },
-
-      replaceAllMatches:
-        (replacement: string) =>
-        ({ editor }) => {
-          const storage = editor.storage.searchAndReplace as SearchState;
-          if (storage.results.length === 0) return false;
-
-          const sorted = [...storage.results].sort(
-            (a, b) => b.from - a.from,
-          );
-          const { tr } = editor.state;
-          for (const match of sorted) {
-            tr.insertText(replacement, match.from, match.to);
-          }
-          editor.view.dispatch(tr);
-
-          storage.results = [];
-          storage.currentIndex = -1;
-          editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true));
-          return true;
-        },
-
-      clearDecorations:
-        () =>
-        ({ editor }: { editor: Editor }) => {
-          const storage = editor.storage.searchAndReplace as SearchState;
-          storage.results = [];
-          storage.currentIndex = -1;
-          editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true));
-          return true;
-        },
-
-      clearSearch:
-        () =>
-        ({ editor }) => {
-          const storage = editor.storage.searchAndReplace as SearchState;
-          storage.searchTerm = "";
-          storage.results = [];
-          storage.currentIndex = -1;
-          storage.regexError = null;
-          editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true));
-          return true;
-        },
-
-      findNext:
-        () =>
-        ({ editor }: { editor: Editor }) => {
-          const storage = editor.storage.searchAndReplace as SearchState;
-          if (storage.results.length === 0 && storage.searchTerm) {
-            runSearch(editor, storage);
-          }
-          if (storage.results.length === 0) return false;
-          storage.currentIndex =
-            (storage.currentIndex + 1) % storage.results.length;
-          editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true));
-          const match = storage.results[storage.currentIndex];
-          if (match) {
-            editor.commands.setTextSelection(match.from);
-            scrollToMatch(editor, match);
-          }
-          return true;
-        },
-
-      findPrevious:
-        () =>
-        ({ editor }: { editor: Editor }) => {
-          const storage = editor.storage.searchAndReplace as SearchState;
-          if (storage.results.length === 0 && storage.searchTerm) {
-            runSearch(editor, storage);
-          }
-          if (storage.results.length === 0) return false;
-          storage.currentIndex =
-            (storage.currentIndex - 1 + storage.results.length) %
-            storage.results.length;
-          editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true));
-          const match = storage.results[storage.currentIndex];
-          if (match) {
-            editor.commands.setTextSelection(match.from);
-            scrollToMatch(editor, match);
-          }
-          return true;
-        },
-    };
+  onTransaction({ editor, transaction }) {
+    const meta: SearchMeta | undefined = transaction.getMeta(searchPluginKey);
+    if (!meta?.reveal) return;
+    const search = searchPluginKey.getState(editor.state)!.search;
+    const match = search.results[search.currentIndex];
+    if (match) scrollToMatch(editor, match);
   },
 
   addProseMirrorPlugins() {
-    const extensionThis = this;
-
-    return [
-      new Plugin({
-        key: searchPluginKey,
-        state: {
-          init() {
-            return DecorationSet.empty;
-          },
-          apply(tr, _oldState) {
-            if (tr.getMeta(searchPluginKey)) {
-              const storage = extensionThis.storage as SearchState;
-              return createDecorations(
-                tr.doc,
-                storage.results,
-                storage.currentIndex,
-              );
-            }
-            // If the document changed, recompute
-            if (tr.docChanged) {
-              const storage = extensionThis.storage as SearchState;
-              if (storage.searchTerm) {
-                const { results } = findMatches(tr.doc, {
-                  searchTerm: storage.searchTerm,
-                  caseSensitive: storage.caseSensitive,
-                  useRegex: storage.useRegex,
-                  wholeWord: storage.wholeWord,
-                });
-                storage.results = results;
-                if (
-                  storage.currentIndex >= results.length
-                ) {
-                  storage.currentIndex = results.length > 0 ? 0 : -1;
-                }
-                return createDecorations(
-                  tr.doc,
-                  results,
-                  storage.currentIndex,
-                );
-              }
-            }
-            return _oldState;
-          },
+    const editor = this.editor;
+    return [new Plugin<SearchPluginState>({
+      key: searchPluginKey,
+      state: {
+        init: () => ({ search: initialSearch(), decorations: DecorationSet.empty }),
+        apply(tr, previous) {
+          const meta: SearchMeta | undefined = tr.getMeta(searchPluginKey);
+          if (!meta && (!tr.docChanged || !previous.search.active)) return previous;
+          let search = meta?.search ?? previous.search;
+          if (search.active && meta?.doc !== tr.doc) {
+            search = searchDocument(tr.doc, search, search.currentIndex);
+          }
+          return { search, decorations: createDecorations(tr.doc, search.results, search.currentIndex) };
         },
-        props: {
-          decorations(state) {
-            return this.getState(state);
-          },
-        },
-      }),
-    ];
+      },
+      // TipTap can reuse one extension object across editors. Expose only
+      // this view's committed search, even when other snapshots are applied.
+      view(view) {
+        const publish = () => {
+          editor.storage.searchAndReplace = searchPluginKey.getState(view.state)!.search;
+        };
+        publish();
+        return { update: publish };
+      },
+      props: {
+        decorations: state => searchPluginKey.getState(state)?.decorations,
+      },
+    })];
   },
 });

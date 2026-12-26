@@ -30,7 +30,8 @@ describe("minimalMarkdownEscape", () => {
     expect(minimalMarkdownEscape("ci [1.981,4.039] lo")).toBe("ci [1.981,4.039] lo");
     // A real link in a TEXT node MUST stay escaped or it re-parses as a link (drift):
     expect(minimalMarkdownEscape("see [x](y) now")).toBe("see \\[x](y) now");
-    expect(minimalMarkdownEscape("ref [a][b] def")).toBe("ref \\[a][b] def");
+    // A trailing [b] could independently resolve as a shortcut reference.
+    expect(minimalMarkdownEscape("ref [a][b] def")).toBe("ref \\[a]\\[b] def");
   });
 
   it("never escapes a closing bracket (inert without an unescaped opener)", () => {
@@ -150,8 +151,8 @@ describe("resolveSaveContent", () => {
 // Round-trip fidelity through the real app pipeline
 // ---------------------------------------------------------------------------
 
-function roundTrip(md: string): string {
-  const editor = new TiptapEditor({
+function createEditor() {
+  return new TiptapEditor({
     extensions: [
       ...getExtensions({ getFileDir: () => "" }),
       Markdown.configure({
@@ -163,9 +164,14 @@ function roundTrip(md: string): string {
       }),
     ],
   });
+}
+
+function roundTrip(md: string): string {
+  const editor = createEditor();
   try {
     editor.commands.setContent(md, false);
-    // Mirror the save path: serialize + preserve the source's newline convention.
+    // Exercise the serializer in isolation. App saves also carry the original
+    // source and edit history (source-preservation.test.ts, App.integrity.test.tsx).
     return ensureTrailingNewline(editor.storage.markdown.getMarkdown() as string, md);
   } finally {
     editor.destroy();
@@ -341,4 +347,88 @@ describe.runIf(acceptanceFiles.length > 0)("real-file round-trip acceptance", ()
       expect(roundTrip(src)).toBe(src);
     });
   }
+});
+
+describe("literal rendered edits", () => {
+  // Enter creates a PM paragraph without source bytes. Serialize it separately
+  // as the history projection does, leaving the original references intact.
+  const source = "See [docs][id]";
+  const definitions = '[id]: /old "hover"\n[pic]: /logo.png';
+  it.each([
+    "[id]: /new", "[note]: todo", "[link][id]", "[link](/path)", "![alt](a.png)",
+    "![alt][pic]", "![pic]", "<tag>", "<b>ok</b>", '<img src="x" onerror="alert(1)">',
+    "<!-- keep -->", "<!-- open", "<div class=unfinished", "<https://example.org>", "<user@example.org>",
+    "&amp;", "&lt;name&gt;", "&#65; &#x41;", "$x$", "$$x$$", "$$", "foo $x$ bar",
+    "**bold**", "~~strike~~", "# heading", "- [x] done", "1) numbered", "_ _ _",
+  ])("reopens %j as literal text without changing the preceding link", literal => {
+    const editor = createEditor();
+    try {
+      editor.commands.setContent(source + "\n\n" + definitions, false);
+      editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+      expect(editor.commands.splitBlock()).toBe(true);
+      editor.view.dispatch(editor.state.tr.insertText(literal));
+      const doc = editor.state.doc;
+      expect(doc.lastChild!.textContent).toBe(literal);
+      const paragraph = doc.type.create(null, doc.lastChild);
+      const markdown = editor.storage.markdown.serializer.serialize(paragraph);
+      const assembled = [source, markdown, definitions].join("\n\n");
+      editor.commands.setContent(assembled, false);
+      expect(editor.state.doc.eq(doc), assembled).toBe(true);
+      expect(editor.view.dom.querySelector("a")?.getAttribute("href")).toBe("/old");
+    } finally {
+      editor.destroy();
+    }
+  });
+
+  it.each(["$word$", "[word](/doc)", "[word][id]", "[word]: /new"])(
+    "keeps the syntax literal when part of %j is bold",
+    literal => {
+      const editor = createEditor();
+      try {
+        editor.view.dispatch(editor.state.tr.insertText(literal, 1));
+        editor.chain().setTextSelection({ from: 2, to: 6 }).toggleBold().run();
+        const doc = editor.state.doc;
+        const markdown = editor.storage.markdown.getMarkdown();
+        editor.commands.setContent(markdown + "\n\n" + definitions, false);
+        expect(editor.state.doc.eq(doc), markdown).toBe(true);
+      } finally {
+        editor.destroy();
+      }
+    },
+  );
+
+  it("leaves actual autolink destinations untouched", () => {
+    const link = "<https://example.org/?s=&amp;>";
+    expect(roundTrip(link)).toBe(link);
+  });
+
+  it.each(["[x] done", "[ ] open", "[X] done"])("keeps an ordinary bullet starting with %s", literal => {
+    const editor = createEditor();
+    try {
+      editor.commands.setContent("- item", false);
+      editor.view.dispatch(editor.state.tr.insertText(literal, 3, 7));
+      const doc = editor.state.doc;
+      expect(doc.firstChild!.type.name).toBe("bulletList");
+      const markdown = editor.storage.markdown.getMarkdown();
+      editor.commands.setContent(markdown, false);
+      expect(editor.state.doc.eq(doc), markdown).toBe(true);
+    } finally {
+      editor.destroy();
+    }
+  });
+
+  it.each([
+    "Use x < y and y > z, n<10, A & B, R&D.",
+    "Cost $5 and $6, for $11 total.",
+    "Journal [F#282] and [[wiki]] and [plain brackets].",
+  ])("keeps ordinary prose byte-identical: %s", source => {
+    expect(minimalMarkdownEscape(source, true)).toBe(source);
+    expect(roundTrip(source)).toBe(source);
+  });
+});
+
+it("retains line endings between two separate insertions in a mixed file", () => {
+  const original = "one\r\ntwo\nthree\rfour\r\nfive\nsix";
+  const edited = "one\nnew A\ntwo\nthree\nfour\nnew B\nfive\nsix";
+  expect(matchLineEndings(edited, original)).toBe("one\r\nnew A\r\ntwo\nthree\rfour\r\nnew B\r\nfive\nsix");
 });

@@ -2,7 +2,8 @@ import type { EditHistory } from "@/lib/edit-history";
 import type { EditorState } from "@tiptap/pm/state";
 import { useState, useCallback, useRef, useMemo, useEffect } from "react";
 import type { JSONContent } from "@tiptap/core";
-import { samePath } from "@/lib/path-identity";
+import { resolveSaveContent } from "@/lib/markdown-fidelity";
+import { normalizePathKey, samePath } from "@/lib/path-identity";
 
 export interface FileTab {
   id: string;
@@ -23,6 +24,8 @@ export interface FileTab {
    * autosave) must check this first.
    */
   isHydrated: boolean;
+  /** Changes only when a disk load replaces this tab's document. */
+  loadRevision?: number;
   /**
    * Session-only cache of `content`'s body as a ProseMirror JSON doc, captured
    * when the tab is left. Restoring via JSON skips the slow markdown re-parse on
@@ -123,9 +126,15 @@ function loadPersistedTabs(): { tabs: FileTab[]; activeTabId: string } | null {
     if (!raw) return null;
     const parsed: PersistedState = JSON.parse(raw);
     if (!Array.isArray(parsed.tabs) || parsed.tabs.length === 0) return null;
-    const validTabs = parsed.tabs.filter(
-      (t) => t.filePath && isValidPath(t.filePath),
-    );
+    // Older sessions may have persisted two owners after Save As. Persistence
+    // contains paths only, so prefer the selected tab's scroll position.
+    const owners = new Map<string, PersistedTab>();
+    for (const tab of parsed.tabs) {
+      if (!tab.filePath || !isValidPath(tab.filePath)) continue;
+      const key = normalizePathKey(tab.filePath);
+      if (!owners.has(key) || tab.id === parsed.activeTabId) owners.set(key, tab);
+    }
+    const validTabs = [...owners.values()];
     if (validTabs.length === 0) return null;
     const tabs: FileTab[] = validTabs.map((t) => createTab({
       id: t.id,
@@ -199,6 +208,10 @@ export function useFileTabs() {
    * reported failure for a Save All that had in fact saved everything.
    */
   const getTabsSnapshot = useCallback(() => tabsRef.current, []);
+  const getLoadRevision = useCallback((id: string) =>
+    tabsRef.current.find(tab => tab.id === id)?.loadRevision, []);
+  const isPathOpen = useCallback((path: string, exceptId?: string) =>
+    tabsRef.current.some((tab) => tab.id !== exceptId && samePath(tab.filePath, path)), []);
   /**
    * The active tab id as of right now.
    *
@@ -235,6 +248,9 @@ export function useFileTabs() {
   // tab: the user keeps the buffer, which then has no path and is the only copy
   // of that content.
   const updateTabPath = useCallback((id: string, newPath: string | null, newName: string) => {
+    const tab = tabsRef.current.find((t) => t.id === id);
+    if (!tab || (newPath && isPathOpen(newPath, id))) return;
+    if (tab.filePath === newPath && tab.fileName === newName) return;
     advanceTabRevision(id);
     const updated = tabsRef.current.map((t) => (
       t.id === id ? { ...t, filePath: newPath, fileName: newName } : t
@@ -242,7 +258,7 @@ export function useFileTabs() {
     tabsRef.current = updated;
     setTabs(updated);
     queueMicrotask(() => persistTabs(updated, activeTabIdRef.current));
-  }, [advanceTabRevision]);
+  }, [advanceTabRevision, isPathOpen]);
   useEffect(() => {
     const ids = new Set(tabs.map((t) => t.id));
     mruRef.current = mruRef.current.filter((id) => ids.has(id));
@@ -462,7 +478,7 @@ export function useFileTabs() {
     (tabId: string): { switchTo: FileTab | null } => {
       const currentTabs = tabsRef.current;
       const closing = currentTabs.find((t) => t.id === tabId);
-      if (closing && tabId === activeTabIdRef.current) {
+      if (closing && !closing.filePath && tabId === activeTabIdRef.current) {
         const clean = isCleanRef.current?.() ?? false;
         const md = clean ? closing.savedContent : getMarkdownRef.current?.() ?? closing.content;
         pushClosedTab({ ...closing, content: md });
@@ -506,7 +522,7 @@ export function useFileTabs() {
     const activeId = activeTabIdRef.current;
     const clean = isCleanRef.current?.() ?? false;
     for (const tab of closing) {
-      if (tab.id === activeId) {
+      if (!tab.filePath && tab.id === activeId) {
         // Only the active tab's text lives in the editor rather than the tab.
         const md = clean ? tab.savedContent : getMarkdownRef.current?.() ?? tab.content;
         pushClosedTab({ ...tab, content: md });
@@ -591,14 +607,24 @@ export function useFileTabs() {
   const markTabDirty = useCallback(
     (tabId?: string) => {
       const id = tabId ?? activeTabIdRef.current;
-      advanceTabRevision(id);
       const current = tabsRef.current.find((tab) => tab.id === id);
+      if (current && !current.isHydrated && id === activeTabIdRef.current) {
+        // The startup editor is a blank scratch buffer until disk bytes arrive.
+        // Give early typing its own owner. Leave the named tab parked for its
+        // original read, so a late response cannot discard or misfile the draft.
+        const scratch = createTab({ isDirty: true });
+        tabsRef.current = [...tabsRef.current, scratch];
+        setTabs(tabsRef.current);
+        activate(scratch.id);
+        return;
+      }
+      advanceTabRevision(id);
       if (current?.isDirty) return;
       const updated = tabsRef.current.map((t) => (t.id === id ? { ...t, isDirty: true } : t));
       tabsRef.current = updated;
       setTabs(updated);
     },
-    [advanceTabRevision],
+    [activate, advanceTabRevision],
   );
 
   // Inverse of markTabDirty — clears the flag when the buffer returns to the
@@ -615,6 +641,40 @@ export function useFileTabs() {
     },
     [],
   );
+
+  // Keep the actual disk baseline even if the owning revision moved on.
+  // A save issued from the editor may finish after that tab switched out.
+  // In that case its complete snapshot can prove that nothing else changed.
+  // Save All settles its own background writes after checking their revision.
+  const recordDiskWrite = useCallback((
+    id: string, path: string, expected: string, content: string, fromEditor = false,
+  ) => {
+    const tab = tabsRef.current.find((t) => t.id === id);
+    if (!tab || !samePath(tab.filePath, path) || tab.savedContent !== expected || content === expected) return;
+    const settled = fromEditor && activeTabIdRef.current !== id &&
+      resolveSaveContent(true, expected, () => tab.content) === content;
+    tabsRef.current = tabsRef.current.map((t) =>
+      t.id === id ? { ...t, savedContent: content, isDirty: !settled } : t,
+    );
+    setTabs(tabsRef.current);
+  }, []);
+
+  // The destination of a successful Save As belongs to this tab even
+  // if a newer edit or a switch prevented the old revision settling clean.
+  const adoptSaveAs = useCallback((
+    id: string, original: string | null, path: string, name: string, content: string,
+  ) => {
+    const tab = tabsRef.current.find((t) => t.id === id);
+    if (!tab || tab.filePath !== original || isPathOpen(path, id)) return false;
+    advanceTabRevision(id);
+    tabsRef.current = tabsRef.current.map((t) => t.id === id
+      ? { ...t, filePath: path, fileName: name, savedContent: content,
+          isDirty: activeTabIdRef.current === id || resolveSaveContent(true, t.savedContent, () => t.content) !== content }
+      : t);
+    setTabs(tabsRef.current);
+    queueMicrotask(() => persistTabs(tabsRef.current, activeTabIdRef.current));
+    return true;
+  }, [advanceTabRevision, isPathOpen]);
 
   const markTabSaved = useCallback(
     (
@@ -635,6 +695,7 @@ export function useFileTabs() {
         return false;
       }
       const nextFilePath = updates.filePath !== undefined ? updates.filePath : current.filePath;
+      if (nextFilePath && isPathOpen(nextFilePath, tabId)) return false;
       const nextFileName = updates.fileName !== undefined ? updates.fileName : current.fileName;
       // Effects can mirror a save that an owning call already settled. That is
       // an observation, not a content transition, so it must not invalidate a
@@ -654,6 +715,7 @@ export function useFileTabs() {
                 ...t,
                 isDirty: false,
                 savedContent: updates.savedContent,
+                content: updates.savedContent,
                 ...(updates.filePath !== undefined
                   ? { filePath: updates.filePath }
                   : {}),
@@ -669,7 +731,7 @@ export function useFileTabs() {
       queueMicrotask(() => persistTabs(updated, activeTabIdRef.current));
       return true;
     },
-    [advanceTabRevision, getTabRevision],
+    [advanceTabRevision, getTabRevision, isPathOpen],
   );
 
   // Update a tab's content without switching to it — used for background hydration
@@ -682,10 +744,10 @@ export function useFileTabs() {
       ) {
         return false;
       }
-      advanceTabRevision(tabId);
+      const loadRevision = advanceTabRevision(tabId);
       const updated = tabsRef.current.map((t) =>
           t.id === tabId
-            ? { ...t, content, savedContent: content, isDirty: false, isHydrated: true, editHistory: undefined, editorState: undefined, docJSON: undefined }
+            ? { ...t, loadRevision, content, savedContent: content, isDirty: false, isHydrated: true, editHistory: undefined, editorState: undefined, docJSON: undefined }
             : t,
       );
       tabsRef.current = updated;
@@ -702,6 +764,10 @@ export function useFileTabs() {
     getMru,
     getTabRevision,
     getTabsSnapshot,
+    getLoadRevision,
+    isPathOpen,
+    recordDiskWrite,
+    adoptSaveAs,
     getActiveTabId,
     updateTabPath,
     switchTab,

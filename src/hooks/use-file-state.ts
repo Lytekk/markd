@@ -1,3 +1,5 @@
+import type { useFileTabs } from "./use-file-tabs";
+import { samePath } from "@/lib/path-identity";
 import type { EditHistory } from "@/lib/edit-history";
 import type { EditorState } from "@tiptap/pm/state";
 import { useState, useCallback, useRef, useEffect } from "react";
@@ -57,7 +59,10 @@ const INITIAL_FILE_STATE: FileState = {
   openCount: 0,
 };
 
-export function useFileState() {
+type TabOwners = Pick<ReturnType<typeof useFileTabs>, "getActiveTabId" | "getLoadRevision" | "isPathOpen" | "recordDiskWrite" | "adoptSaveAs">;
+
+export function useFileState(tabs?: TabOwners) {
+  const { getActiveTabId, getLoadRevision, isPathOpen, recordDiskWrite, adoptSaveAs } = tabs ?? {};
   const stateRef = useRef<FileState>(INITIAL_FILE_STATE);
   const [state, setState] = useState<FileState>(() => stateRef.current);
   const updateState = useCallback((updater: (current: FileState) => FileState) => {
@@ -111,64 +116,101 @@ export function useFileState() {
 
   const getCurrentState = useCallback(() => stateRef.current, []);
 
+  // An undo can match the old savedContent while its replacement is in
+  // flight. A clean-looking tab cannot be closed until that write settles.
+  const pendingWrites = useRef(new Map<symbol, string | undefined>());
+  const picking = useRef(new Set<string | undefined>());
+  const hasPendingWrites = useCallback((id?: string) => id === undefined
+    ? pendingWrites.current.size > 0
+    : Array.from(pendingWrites.current.values()).includes(id), []);
+  const trackWrite = useCallback(<T,>(id: string | undefined, write: Promise<T>) => {
+    const token = Symbol("write");
+    pendingWrites.current.set(token, id);
+    return write.finally(() => { pendingWrites.current.delete(token); });
+  }, []);
+
+  // Publication and settlement are separate. Even a superseded write changed
+  // the bytes on disk. Carry that fact to the owning tab before releasing the
+  // path queue, without declaring a newer edit (including an undo) clean.
+  const published = useCallback((
+    owner: string | undefined, path: string, expected: string, content: string, fromEditor = false,
+  ) => {
+    if (owner) recordDiskWrite?.(owner, path, expected, content, fromEditor);
+    const current = stateRef.current;
+    if (
+      owner !== getActiveTabId?.() || !samePath(current.filePath, path) ||
+      current.savedContent !== expected || expected === content
+    ) return;
+    updateState((prev) => ({ ...prev, savedContent: content, isDirty: true }));
+    if (!current.isDirty) scheduleAutoSaveRef.current(contentRevisionRef.current, current.filePath);
+  }, [getActiveTabId, recordDiskWrite, updateState]);
+
+  const writeNamed = useCallback((
+    path: string, md: string, revision: number, automatic: boolean,
+  ): Promise<SaveOutcome> => {
+    const owner = getActiveTabId?.();
+    const load = owner ? getLoadRevision?.(owner) : stateRef.current.openCount;
+    const ownsRevision = () => revision === contentRevisionRef.current &&
+      owner === getActiveTabId?.() && stateRef.current.filePath === path;
+    if (picking.current.has(owner)) return Promise.resolve("superseded");
+    return trackWrite(owner, queueFileWrite<SaveOutcome>(path, async () => {
+      if (!ownsRevision() || (automatic && isAutoSavePaused(path))) return "superseded";
+      if (isPathOpen?.(path, owner)) return "in-use";
+      const current = stateRef.current;
+      if (!current.isDirty) return "written"; // Clean Ctrl+S must not replace a newer disk version.
+      const expected = current.savedContent;
+      const ok = await saveToFile(path, md, { kind: "existing", content: expected });
+      if (ok !== true) return ok === "conflict" ? "conflict" : "failed";
+      // A reload may have observed the old bytes just before publication.
+      // That new buffer must not auto-write stale data over a later version.
+      if ((owner ? getLoadRevision?.(owner) : stateRef.current.openCount) !== load) return "superseded";
+      published(owner, path, expected, md, true);
+      if (!ownsRevision()) return "superseded";
+      contentRevisionRef.current += 1;
+      clearAutoSave();
+      updateState((prev) => ({ ...prev, isDirty: false, savedContent: md, lastSaved: Date.now() }));
+      return "written";
+    }));
+  }, [clearAutoSave, getActiveTabId, getLoadRevision, isAutoSavePaused, isPathOpen, published, trackWrite, updateState]);
+
+  const markdownForSave = useCallback((snapshot: FileState) => resolveSaveContent(
+    snapshot.isDirty,
+    snapshot.savedContent,
+    () => {
+      if (!getMarkdownRef.current) throw new Error("Editor is not ready");
+      return getMarkdownRef.current();
+    },
+  ), []);
+
   const scheduleAutoSave = useCallback(
     (revision: number, filePath: string | null, attempt = 0) => {
       clearAutoSave();
       if (!filePath || isAutoSavePaused(filePath)) return;
 
-      autoSaveTimerRef.current = setTimeout(() => {
-        void (async () => {
-          const current = stateRef.current;
-          if (
-            isAutoSavePaused(filePath) ||
-            contentRevisionRef.current !== revision ||
-            !current.isDirty ||
-            current.filePath !== filePath
-          ) {
-            return;
-          }
-          const md = resolveSaveContent(
-            true,
-            current.savedContent,
-            () => getMarkdownRef.current?.() ?? "",
-          );
-          const ok = await queueFileWrite(filePath, async () => {
-            if (
-              isAutoSavePaused(filePath) ||
-              contentRevisionRef.current !== revision ||
-              stateRef.current.filePath !== filePath
-            ) {
-              return null;
-            }
-            return saveToFile(filePath, md);
-          });
-          if (ok === null) return;
-          if (
-            contentRevisionRef.current !== revision ||
-            stateRef.current.filePath !== filePath
-          ) {
-            return;
-          }
-          if (!ok) {
-            if (attempt < AUTO_SAVE_MAX_RETRIES && stateRef.current.isDirty) {
-              scheduleAutoSaveRef.current(revision, filePath, attempt + 1);
-            } else {
-              console.error("[autosave] failed; document remains unsaved");
-            }
-            return;
-          }
-          contentRevisionRef.current += 1;
-          clearAutoSave();
-          updateState((prev) => ({
-            ...prev,
-            isDirty: false,
-            savedContent: md,
-            lastSaved: Date.now(),
-          }));
-        })();
+      autoSaveTimerRef.current = setTimeout(async () => {
+        const current = stateRef.current;
+        if (
+          isAutoSavePaused(filePath) || contentRevisionRef.current !== revision ||
+          !current.isDirty || current.filePath !== filePath
+        ) return;
+        let outcome: SaveOutcome;
+        try {
+          outcome = await writeNamed(filePath, markdownForSave(current), revision, true);
+        } catch (error) {
+          console.error("[autosave] document remains unsaved", error);
+          return;
+        }
+        // A conflict needs user action. Never retry against newly observed bytes.
+        if (outcome !== "failed" || contentRevisionRef.current !== revision ||
+            stateRef.current.filePath !== filePath || !stateRef.current.isDirty) return;
+        if (attempt < AUTO_SAVE_MAX_RETRIES) {
+          scheduleAutoSaveRef.current(revision, filePath, attempt + 1);
+        } else {
+          console.error("[autosave] failed; document remains unsaved");
+        }
       }, attempt === 0 ? AUTO_SAVE_DELAY_MS : AUTO_SAVE_RETRY_DELAY_MS);
     },
-    [clearAutoSave, isAutoSavePaused, updateState],
+    [clearAutoSave, isAutoSavePaused, markdownForSave, writeNamed],
   );
   scheduleAutoSaveRef.current = scheduleAutoSave;
 
@@ -243,116 +285,76 @@ export function useFileState() {
     }));
   }, [updateState]);
 
-  const handleSave = useCallback(async (): Promise<SaveOutcome> => {
-    // Round-trip fidelity: a clean buffer writes savedContent VERBATIM (no
-    // re-serialization → no normalization churn on untouched files); a dirty
-    // buffer serializes with the source's trailing-newline convention.
-    const snapshot = stateRef.current;
-    const revision = contentRevisionRef.current;
-    const md = resolveSaveContent(
-      snapshot.isDirty,
-      snapshot.savedContent,
-      () => getMarkdownRef.current?.() ?? "",
-    );
-    clearAutoSave();
-
-    const filePath = snapshot.filePath;
-    if (filePath) {
-      const ok = await queueFileWrite(filePath, async () => {
-        if (
-          contentRevisionRef.current !== revision ||
-          stateRef.current.filePath !== filePath
-        ) {
-          return null;
-        }
-        return saveToFile(filePath, md);
-      });
-      // The queue skipped this write because a newer one owns the path.
-      if (ok === null) return "superseded";
-      if (!ok) {
-        // Re-arm against the CURRENT revision, not the one this save captured.
-        // Typing during a slow failing write advances the revision and arms its
-        // own timer; rescheduling the stale one cleared that live timer and then
-        // installed a callback that would refuse to fire — leaving the document
-        // with no autosave at all, exactly when a save had just failed.
-        if (stateRef.current.isDirty) {
-          scheduleAutoSave(contentRevisionRef.current, stateRef.current.filePath ?? filePath);
-        }
-        return "failed";
-      }
-      // The bytes are on disk. If the buffer moved on while the write was in
-      // flight, this call may no longer settle the saved state — but it must not
-      // report a failure for a write that succeeded.
-      if (
-        contentRevisionRef.current !== revision ||
-        stateRef.current.filePath !== filePath
-      ) {
-        return "superseded";
-      }
-      contentRevisionRef.current += 1;
-      updateState((prev) => ({ ...prev, isDirty: false, savedContent: md, lastSaved: Date.now() }));
-      return "written";
-    }
-
-    // No path yet — save as
-    const result = await saveFileAs(md, snapshot.fileName);
-    if (result.status !== "saved") {
-      if (stateRef.current.isDirty && stateRef.current.filePath) {
-        scheduleAutoSave(contentRevisionRef.current, stateRef.current.filePath);
-      }
-      return result.status;
-    }
-    if (
-      contentRevisionRef.current !== revision ||
-      stateRef.current.filePath !== snapshot.filePath
-    ) {
-      return "superseded";
-    }
-    contentRevisionRef.current += 1;
-    updateState((prev) => ({
-      ...prev,
-      filePath: result.path,
-      fileName: result.name,
-      isDirty: false,
-      savedContent: md,
-      lastSaved: Date.now(),
-    }));
-    return "written";
-  }, [clearAutoSave, scheduleAutoSave, updateState]);
-
   const handleSaveAs = useCallback(async (): Promise<SaveOutcome> => {
     const snapshot = stateRef.current;
     const revision = contentRevisionRef.current;
-    const md = resolveSaveContent(
-      snapshot.isDirty,
-      snapshot.savedContent,
-      () => getMarkdownRef.current?.() ?? "",
-    );
-    clearAutoSave();
-    const result = await saveFileAs(md, snapshot.fileName);
-    if (result.status !== "saved") {
-      if (stateRef.current.isDirty && stateRef.current.filePath) {
-        scheduleAutoSave(contentRevisionRef.current, stateRef.current.filePath);
+    const owner = getActiveTabId?.();
+    const load = owner ? getLoadRevision?.(owner) : snapshot.openCount;
+    const sameLoad = () => (owner ? getLoadRevision?.(owner) : stateRef.current.openCount) === load;
+    const md = markdownForSave(snapshot);
+    const isCurrent = () => contentRevisionRef.current === revision &&
+      getActiveTabId?.() === owner && stateRef.current.filePath === snapshot.filePath;
+    const isOpen = (path: string) => isPathOpen?.(path, owner) ?? false;
+    if (picking.current.has(owner)) return "superseded";
+    picking.current.add(owner);
+    const pause = pauseAutoSave();
+    try {
+      const result = await trackWrite(owner, saveFileAs(md, snapshot.fileName, {
+        isCurrent,
+        isOpen,
+        source: snapshot.filePath ? {
+          path: snapshot.filePath,
+          getBaseline: () => stateRef.current.savedContent,
+          published: (expected, content) => {
+            if (sameLoad()) published(owner, snapshot.filePath!, expected, content);
+          },
+        } : undefined,
+      }));
+      if (result.status !== "saved") {
+        if (result.status === "conflict") cancelAutoSavePause(pause);
+        return isCurrent() ? result.status : "superseded";
       }
-      return result.status;
+      if (!sameLoad()) return "superseded";
+      if (isOpen(result.path)) return "in-use";
+      const exact = isCurrent();
+      if (!exact) {
+        // The picker completed while the original buffer was current, then a
+        // keystroke or switch raced the write. Adopt its destination even for
+        // an inactive tab. Autosave must never resume against the old source.
+        if (!owner || !adoptSaveAs?.(owner, snapshot.filePath, result.path, result.name, md) ||
+            getActiveTabId?.() !== owner) return "superseded";
+      }
+      const nextRevision = ++contentRevisionRef.current;
+      clearAutoSave();
+      updateState((prev) => ({
+        ...prev,
+        filePath: result.path,
+        fileName: result.name,
+        isDirty: !exact,
+        savedContent: md,
+        lastSaved: Date.now(),
+      }));
+      if (!exact) scheduleAutoSave(nextRevision, result.path);
+      return exact ? "written" : "superseded";
+    } finally {
+      picking.current.delete(owner);
+      resumeAutoSave(pause);
     }
-    if (
-      contentRevisionRef.current !== revision ||
-      stateRef.current.filePath !== snapshot.filePath
-    ) {
-      return "superseded";
+  }, [adoptSaveAs, cancelAutoSavePause, clearAutoSave, getActiveTabId, getLoadRevision, isPathOpen, markdownForSave,
+    pauseAutoSave, published, resumeAutoSave, scheduleAutoSave, trackWrite, updateState]);
+
+  const handleSave = useCallback(async (): Promise<SaveOutcome> => {
+    const snapshot = stateRef.current;
+    if (!snapshot.filePath) return handleSaveAs();
+    const revision = contentRevisionRef.current;
+    const md = markdownForSave(snapshot);
+    clearAutoSave();
+    const outcome = await writeNamed(snapshot.filePath, md, revision, false);
+    if (outcome === "failed" && stateRef.current.isDirty && contentRevisionRef.current === revision) {
+      scheduleAutoSave(revision, snapshot.filePath);
     }
-    contentRevisionRef.current += 1;
-    updateState((prev) => ({
-      ...prev,
-      filePath: result.path,
-      fileName: result.name,
-      isDirty: false,
-      savedContent: md,
-      lastSaved: Date.now(),
-    }));
-    return "written";
-  }, [clearAutoSave, scheduleAutoSave, updateState]);
+    return outcome;
+  }, [clearAutoSave, handleSaveAs, markdownForSave, scheduleAutoSave, writeNamed]);
 
   const handleFileSelect = useCallback(async (entry: FileEntry) => {
     if (entry.kind !== "file") return;
@@ -486,6 +488,9 @@ export function useFileState() {
     markDirty,
     markClean,
     getContentRevision,
+    hasPendingWrites,
+    trackWrite,
+    published,
     pauseAutoSave,
     resumeAutoSave,
     cancelAutoSavePause,

@@ -18,8 +18,8 @@ import { Fragment, type Node as PMNode } from "@tiptap/pm/model";
  *    post-pass over each rendered cell segment is correct for text, code and
  *    chips alike. Mutating state.out is the lib's own pattern (trimInline).
  *
- * Everything else (header/span fallback to a raw HTML block, the inTable
- * flag that hardBreak reads to emit <br>) mirrors upstream byte-for-byte.
+ * Headerless, spanning and multi-block tables use an HTML fallback.
+ * The inTable flag lets hardBreak emit <br> as it does upstream.
  * Override lands via getMarkdownSpec's `{...default, ...extensionStorage}`
  * precedence; @tiptap/extension-table defines no storage of its own.
  */
@@ -39,45 +39,25 @@ function childNodes(node: PMNode): PMNode[] {
   return out;
 }
 
-function hasSpan(node: PMNode): boolean {
-  return Number(node.attrs.colspan) > 1 || Number(node.attrs.rowspan) > 1;
-}
-
-/** A table is GFM-expressible only as header row + simple single-block cells. */
+/** GFM cells contain inline content in a single paragraph, without spans. */
 function isMarkdownSerializable(node: PMNode): boolean {
-  const rows = childNodes(node);
-  const firstRow = rows[0];
-  if (!firstRow) return false;
-  const bodyRows = rows.slice(1);
-
-  if (
-    childNodes(firstRow).some(
-      (cell) => cell.type.name !== "tableHeader" || hasSpan(cell) || cell.childCount > 1,
-    )
-  ) {
-    return false;
-  }
-  if (
-    bodyRows.some((row) =>
-      childNodes(row).some(
-        (cell) => cell.type.name === "tableHeader" || hasSpan(cell) || cell.childCount > 1,
-      ),
-    )
-  ) {
-    return false;
-  }
-  return true;
+  return node.childCount > 0 && childNodes(node).every((row, index) =>
+    childNodes(row).every(cell =>
+      cell.type.name === (index === 0 ? "tableHeader" : "tableCell") &&
+      cell.attrs.colspan === 1 && cell.attrs.rowspan === 1 &&
+      cell.childCount === 1 && cell.firstChild?.type.name === "paragraph",
+    ),
+  );
 }
 
-/** Mirrors tiptap-markdown's HTMLNode fallback incl. its commonmark block formatting. */
+// TipTap already returns a complete, schema-escaped fragment. Do not
+// reparse it through a div (which drops a body wrapper). Keep the HTML on
+// one line so blank lines in cell data cannot terminate the raw HTML block
+// or escape a containing list/quote. Reopening uses the inert raw HTML node.
 function serializeTableAsHTML(node: PMNode): string {
-  const html = getHTMLFromFragment(Fragment.from(node), node.type.schema);
-  const tmp = document.createElement("div");
-  tmp.innerHTML = `<body>${html}</body>`;
-  const el = tmp.querySelector("body")!.firstElementChild;
-  if (!el) return html;
-  el.innerHTML = el.innerHTML.trim() ? `\n${el.innerHTML}\n` : "\n";
-  return el.outerHTML;
+  return getHTMLFromFragment(Fragment.from(node), node.type.schema)
+    .replace(/\r/g, "&#13;")
+    .replace(/\n/g, "&#10;");
 }
 
 export const FaithfulTable = Table.extend({

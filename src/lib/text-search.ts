@@ -12,7 +12,12 @@ export interface TextRange {
   end: number;
 }
 
-function escapeRegex(str: string): string {
+// Keep an exact repeated replacement available to source projection, even
+// when the visible diff would look like a series of unrelated insertions.
+export const REPLACE_ALL_META = "markdReplaceAll";
+export interface Replacement { spellings: string[]; inserted: string }
+
+export function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
@@ -20,12 +25,12 @@ export function buildSearchRegex(
   opts: SearchOptions,
 ): { regex: RegExp | null; error: string | null } {
   try {
-    const flags = opts.caseSensitive ? "g" : "gi";
-    if (opts.useRegex) return { regex: new RegExp(opts.searchTerm, flags), error: null };
-    if (opts.wholeWord) {
-      return { regex: new RegExp(`\\b${escapeRegex(opts.searchTerm)}\\b`, flags), error: null };
-    }
-    return { regex: new RegExp(escapeRegex(opts.searchTerm), flags), error: null };
+    const flags = opts.caseSensitive ? "gu" : "giu";
+    const pattern = opts.useRegex ? opts.searchTerm : escapeRegex(opts.searchTerm);
+    // Validate before grouping so stray parentheses cannot escape the wrapper.
+    if (opts.useRegex && opts.wholeWord) new RegExp(pattern, flags);
+    const bounded = opts.wholeWord ? "\\b(?:" + pattern + ")\\b" : pattern;
+    return { regex: new RegExp(bounded, flags), error: null };
   } catch (e) {
     return { regex: null, error: e instanceof Error ? e.message : "Invalid regex" };
   }
@@ -39,28 +44,42 @@ export function findTextRanges(
   const { regex, error } = buildSearchRegex(opts);
   if (!regex) return { results: [], error };
 
-  const results: TextRange[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
-    if (match[0].length === 0) {
-      // Zero-length match (e.g. /a*/): step past it or exec loops forever.
-      regex.lastIndex++;
-      continue;
-    }
-    results.push({ start: match.index, end: match.index + match[0].length });
-  }
-  return { results, error: null };
+  return { results: [...matchingRanges(text, regex)], error: null };
 }
 
-/** Replace every range (assumed sorted ascending, non-overlapping) in one pass. */
+/** Unicode regexes consume code points, but match indices remain UTF-16 offsets
+ * for both PM and textarea selection. matchAll advances even on empty matches,
+ * without restarting halfway through a surrogate pair. */
+export function* matchingRanges(text: string, regex: RegExp): Generator<TextRange> {
+  for (const match of text.matchAll(regex)) {
+    if (match[0].length) yield { start: match.index, end: match.index + match[0].length };
+  }
+}
+
+export function validReplacement(text: string): boolean {
+  // In Unicode mode a valid pair is a single code point outside this range.
+  return !/[\uD800-\uDFFF]/u.test(text);
+}
+
+function splitsPair(text: string, offset: number): boolean {
+  const before = text.charCodeAt(offset - 1);
+  const after = text.charCodeAt(offset);
+  return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+}
+
+/** Replace a sorted, non-overlapping batch or leave the original intact. */
 export function replaceAllRanges(
   text: string,
   ranges: TextRange[],
   replacement: string,
 ): string {
+  if (!validReplacement(replacement)) return text;
   let out = "";
   let cursor = 0;
   for (const r of ranges) {
+    if (!Number.isInteger(r.start) || !Number.isInteger(r.end) ||
+        r.start < cursor || r.end <= r.start || r.end > text.length ||
+        splitsPair(text, r.start) || splitsPair(text, r.end)) return text;
     out += text.slice(cursor, r.start) + replacement;
     cursor = r.end;
   }

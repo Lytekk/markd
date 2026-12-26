@@ -1,5 +1,18 @@
 import { expect, it } from "vitest";
-import { createEditHistory, recordSourceEdit, travelEditHistory } from "./edit-history";
+import { createEditHistory, matchesSavedView, recordSourceEdit, rememberSavedView, travelEditHistory } from "./edit-history";
+
+it("only recognizes an implicit trailing newline for the exact acknowledged disk version", () => {
+  const history = createEditHistory("first");
+  expect(matchesSavedView(history, "first\n")).toBe(false);
+  rememberSavedView(history, "first\r\n");
+  expect(matchesSavedView(history, "first\r\n")).toBe(true);
+  expect(matchesSavedView(history, "first\n")).toBe(false);
+  expect(matchesSavedView(history, "other\r\n")).toBe(false);
+  recordSourceEdit(history, "");
+  expect(matchesSavedView(history, "first\r\n")).toBe(false);
+  rememberSavedView(history, "\n");
+  expect(matchesSavedView(history, "\n")).toBe(false);
+});
 
 it("invalidates redo on a new edit and ignores controlled-value echoes", () => {
   const history = createEditHistory("a");

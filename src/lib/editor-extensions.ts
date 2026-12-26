@@ -1,11 +1,13 @@
 import { SharedEditing, type EditingBridge } from "@/lib/shared-editing";
 import StarterKit from "@tiptap/starter-kit";
 import { Extension } from "@tiptap/core";
-import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
+import { MarkdownCodeBlock } from "@/lib/code-block-markdown";
 import TableRow from "@tiptap/extension-table-row";
 import TableCell from "@tiptap/extension-table-cell";
 import TableHeader from "@tiptap/extension-table-header";
 import TaskList from "@tiptap/extension-task-list";
+import { listItemMarkdown } from "@/lib/list-item-markdown";
+import { setupMarkdownTasks } from "@/lib/task-list-markdown";
 import TaskItem from "@tiptap/extension-task-item";
 import Placeholder from "@tiptap/extension-placeholder";
 import { PathAwareLink } from "@/lib/path-aware-link";
@@ -27,6 +29,38 @@ import { RawInlineHTML, RawBlockHTML } from "@/lib/raw-html";
 import { FaithfulTable } from "@/lib/table-fidelity";
 
 const lowlight = createLowlight(common);
+
+const MarkdownImage = ResolvedImage.extend({
+  addAttributes() {
+    // These must remain strings even when they look like numbers or booleans.
+    return {
+      ...this.parent?.(),
+      src: { default: null, parseHTML: el => el.getAttribute("src") },
+      alt: { default: null, parseHTML: el => el.getAttribute("alt") },
+      title: { default: null, parseHTML: el => el.getAttribute("title") },
+    };
+  },
+});
+
+const MarkdownTaskList = TaskList.extend({
+  // Mixed bullets are legal. Require at least one task so toggleTaskList
+  // cannot simply relabel a plain bullet list without creating any tasks.
+  content: "(taskItem | listItem+ taskItem) (taskItem | listItem)*",
+
+  addAttributes() {
+    return {
+      tight: {
+        default: true,
+        rendered: false,
+        parseHTML: el => el.dataset.tight === "true" || !el.querySelector(":scope > li > p"),
+      },
+    };
+  },
+
+  addStorage() {
+    return { markdown: { parse: { setup: setupMarkdownTasks } } };
+  },
+});
 
 const StrikeShortcut = Extension.create({
   name: "strikeShortcut",
@@ -52,17 +86,29 @@ export function getExtensions(opts: ExtensionOptions) {
       codeBlock: false, // replaced by CodeBlockLowlight
       text: false, // replaced by FaithfulText (no HTML-entity escaping on save)
       code: false, // replaced by FaithfulCode (bold/italic may wrap code spans)
+    }).extend({
+      // Allow numbered tasks without changing the ordered list commands or start number.
+      addExtensions() {
+        return (this.parent?.() ?? []).map(ext => {
+          if (ext.type !== "node") return ext;
+          if (ext.name === "orderedList") return ext.extend({ content: "(listItem | taskItem)+" });
+          if (ext.name === "listItem") {
+            return ext.extend({ addStorage: () => ({ markdown: listItemMarkdown }) });
+          }
+          return ext;
+        });
+      },
     }),
     ...(opts.editingBridge ? [SharedEditing.configure({ bridge: opts.editingBridge })] : []),
     FaithfulText,
     FaithfulCode,
     RawInlineHTML,
     RawBlockHTML,
-    CodeBlockLowlight.configure({
+    MarkdownCodeBlock.configure({
       lowlight,
       defaultLanguage: "plaintext",
     }),
-    ResolvedImage.configure({
+    MarkdownImage.configure({
       inline: true,
       allowBase64: true,
       getFileDir: opts.getFileDir,
@@ -73,7 +119,7 @@ export function getExtensions(opts: ExtensionOptions) {
     TableRow,
     TableCell,
     TableHeader,
-    TaskList,
+    MarkdownTaskList,
     TaskItem.configure({
       nested: true,
     }),

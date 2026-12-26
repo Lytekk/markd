@@ -1,7 +1,5 @@
 import MarkdownIt from "markdown-it";
-// markdown-it-task-lists does not publish TypeScript declarations.
-// @ts-expect-error untyped CommonJS plugin with a stable markdown-it signature
-import taskListPlugin from "markdown-it-task-lists";
+import { setupMarkdownTasks } from "./task-list-markdown";
 import markdownItKatex from "@vscode/markdown-it-katex";
 import { splitFrontmatter } from "./frontmatter";
 import {
@@ -16,7 +14,7 @@ type MarkdownPlugin = Parameters<MarkdownIt["use"]>[0];
 // needed here: stats consume tokens, not HTML. The two tokenizing plugins are
 // load-bearing for task-list marker removal and math atom exclusion.
 const parser = new MarkdownIt({ html: true, linkify: false, breaks: false });
-parser.use(taskListPlugin as MarkdownPlugin);
+parser.use(setupMarkdownTasks);
 const katexPlugin =
   (markdownItKatex as unknown as { default?: unknown }).default ?? markdownItKatex;
 parser.use(katexPlugin as MarkdownPlugin);

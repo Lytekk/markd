@@ -78,34 +78,22 @@ export function FindReplace({
     return () => window.removeEventListener("markd:find-seed", handleSeed);
   }, []);
 
-  // One effect drives the backend for term + options (it diffs internally,
-  // so the cost matches the old per-option command effects). The search-term
-  // event keeps App's lastSearchTermRef fresh for F3 reuse.
-  useEffect(() => {
-    if (!backend) return;
-    backend.apply({ searchTerm, caseSensitive, useRegex, wholeWord });
-    // Meta transactions never re-render this panel — bump so the count reads
-    // the post-apply state now…
-    setSearchVersion((v) => v + 1);
-    // …and refresh once next frame: a mount-time apply can land inside the
-    // editor-view attach window (verified live — decorations only stick after
-    // the next tick when the panel mounts in the same commit as the editor).
-    const raf = requestAnimationFrame(() => {
-      backend.refresh();
-      setSearchVersion((v) => v + 1);
-    });
-    if (searchTerm) {
-      window.dispatchEvent(new CustomEvent("markd:search-term", { detail: searchTerm }));
-    }
-    return () => cancelAnimationFrame(raf);
-  }, [backend, searchTerm, caseSensitive, useRegex, wholeWord]);
-
-  // Re-render when the buffer changes under us so the match count stays fresh
+  // Subscribe before apply so navigation, query changes and document edits
+  // all publish the same current index and count, including PM meta updates.
   const [, setSearchVersion] = useState(0);
   useEffect(() => {
     if (!backend) return;
     return backend.subscribe(() => setSearchVersion((v) => v + 1));
   }, [backend]);
+
+  // Apply the term and options together. App retains the term for F3.
+  useEffect(() => {
+    if (!backend) return;
+    backend.apply({ searchTerm, caseSensitive, useRegex, wholeWord });
+    // A mount-time apply can land inside the editor-view attach window.
+    const raf = requestAnimationFrame(() => backend.refresh());
+    return () => cancelAnimationFrame(raf);
+  }, [backend, searchTerm, caseSensitive, useRegex, wholeWord]);
 
   // Clear highlights on unmount (the backend preserves the term for F3 reuse)
   useEffect(() => {

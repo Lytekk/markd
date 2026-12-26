@@ -25,10 +25,10 @@ Published publicly because it solves a real problem and a few people asked. If i
 - Drag-to-reorder document sections from the outline sidebar (or keyboard Alt+Up/Down)
 - Find + replace (Ctrl+F / Ctrl+H) with regex, whole-word, and case-sensitive toggles — each tab remembers its last search, so reopening the panel picks up where you left off; works in source mode too, with in-text match highlighting, and the panel survives toggling between views
 - F3 / Shift+F3 to find next/previous without reopening the panel; Ctrl+F3 to select word and search (both also work in source mode)
-- Ctrl+R to reload active tab from disk; Ctrl+Shift+R to reload all tabs; Ctrl+Shift+S to save all
+- Ctrl+R reloads the active tab, Ctrl+Shift+R reloads all tabs, and Ctrl+Shift+S opens Save As
 - Alt+1 / Alt+2 to switch sidebar between Files and Outline tabs
 - Hotkey hint ribbon — hold Ctrl to see toolbar shortcuts, hold Alt to see sidebar shortcuts
-- Auto-save every 30 seconds for named files
+- Autosave for the active named file after 30 seconds without edits
 - Unsaved work is guarded on every exit — closing the window, closing a tab, Close All, and reloading from disk all prompt before anything is discarded
 - Close All is recoverable: Ctrl+Shift+T walks back through the tabs it closed
 - Opening a file from Explorer/Finder shows that document first, then restores the rest of your session behind it
@@ -50,6 +50,14 @@ Published publicly because it solves a real problem and a few people asked. If i
 - Full width toggle (Ctrl+Shift+F → status bar toggle) for the editor column
 - PDF export via print-to-file with chrome-less print stylesheet
 
+### Saving and editing
+
+Save, autosave and Save All check the file against the last disk contents known to that tab. If another program changed the file, use **Save As** to keep a separate copy or reload to use the disk version. Save As refuses a destination already open in another tab. **Save All** appears when closing all tabs or quitting with unsaved changes. It saves one file at a time. A conflict stops the operation and leaves the tabs open. Earlier successful writes stay on disk.
+
+On supported local Windows volumes Markd uses a filesystem transaction to protect the final comparison and replacement. On shares and other filesystems a separate writer can still race the final rename. Replacement can change file metadata. In particular, saving through a Windows WSL share can reset a private Linux file's permissions to the directory defaults. Use a Linux editor for files that depend on those permissions.
+
+Rendered edits reuse the original Markdown for unchanged blocks and try to splice changes into the original lines. This keeps reference definitions, titles, escapes and spacing through ordinary text edits. Complex structural changes can reformat an affected block. For exact control of Markdown syntax, use **Ctrl+/** to edit the source. Rendered search visits visible text and skips formulas, images and raw HTML. Replacement text is literal even when the search pattern is a regular expression.
+
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
@@ -57,7 +65,7 @@ Published publicly because it solves a real problem and a few people asked. If i
 | Ctrl+N | New file |
 | Ctrl+O | Open file |
 | Ctrl+S | Save |
-| Ctrl+Shift+S | Save all open tabs |
+| Ctrl+Shift+S | Save As |
 | Ctrl+W | Close tab |
 | Ctrl+Shift+W | Close all tabs |
 | Ctrl+T | New tab |
@@ -135,6 +143,10 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib    # filesystem boundary (
 ```
 
 All three run in CI on every push and pull request.
+
+For an additional Windows integration test, run `pnpm build` and then `powershell -NoProfile -File tests/windows/run.ps1` from a Windows checkout with a populated Cargo cache. The script builds offline and runs the frontend in a hidden Tauri WebView2 with a private profile and temporary files. It scripts picker choices and holds selected writes to exercise overlapping operations. It uses the real native file commands, filesystem watcher and 30-second autosave timer.
+
+To exercise a WSL share, add `-WslTempDirectory '\\wsl.localhost\Ubuntu\tmp'` with the correct distribution name. Only the disposable test documents move to the share. If file notifications are unavailable the test sends a focus event to its own hidden window and separately checks a save without refocusing.
 
 ### Building from WSL
 

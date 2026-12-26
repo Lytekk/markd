@@ -85,3 +85,50 @@ describe("wordAt", () => {
     expect(wordAt("", 0)).toBe("");
   });
 });
+
+describe("Unicode and regex boundaries", () => {
+  const opts = { caseSensitive: false, useRegex: true, wholeWord: false };
+
+  it("consumes whole code points while retaining UTF-16 offsets", () => {
+    const text = "😀𐐀a";
+    const { results } = findTextRanges(text, { ...opts, searchTerm: "." });
+    expect(results).toEqual([{ start: 0, end: 2 }, { start: 2, end: 4 }, { start: 4, end: 5 }]);
+    expect(replaceAllRanges(text, results, "X")).toBe("XXX");
+    for (const searchTerm of ["\\uD83D", "\\uDE00", "[\\uD800-\\uDFFF]"]) {
+      expect(findTextRanges(text, { ...opts, searchTerm }).results).toEqual([]);
+    }
+  });
+
+  it("advances past zero-width hits beside astral characters", () => {
+    expect(findTextRanges("😀a😀", { ...opts, searchTerm: "a*" }).results)
+      .toEqual([{ start: 2, end: 3 }]);
+    expect(findTextRanges("😀", { ...opts, searchTerm: "(?=.)|$" }).results).toEqual([]);
+  });
+
+  it("applies Whole Word to the entire regex, including alternation", () => {
+    const text = "cat scat cat_ cat9 cat. cat猫 dog doggy";
+    const { results } = findTextRanges(text, { ...opts, searchTerm: "cat|dog", wholeWord: true });
+    expect(replaceAllRanges(text, results, "X")).toBe("X scat cat_ cat9 X. X猫 X doggy");
+  });
+});
+
+it("rejects invalid raw regexes even when the whole-word wrapper would balance them", () => {
+  const { regex, error } = buildSearchRegex({
+    searchTerm: "cat)|(?:dog", caseSensitive: false, useRegex: true, wholeWord: true,
+  });
+  expect(regex).toBeNull();
+  expect(error).toBeTruthy();
+});
+
+it("never applies a partial, overlapping, or surrogate-splitting batch of offsets", () => {
+  const text = "😀abc";
+  for (const ranges of [
+    [{ start: 0, end: 1 }],
+    [{ start: 1, end: 2 }],
+    [{ start: 0, end: 2 }, { start: 2, end: 9 }],
+    [{ start: 2, end: 4 }, { start: 3, end: 5 }],
+  ]) {
+    expect(replaceAllRanges(text, ranges, "X")).toBe(text);
+  }
+  expect(replaceAllRanges(text, [{ start: 2, end: 5 }], "\udc00")).toBe(text);
+});

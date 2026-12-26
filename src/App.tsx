@@ -2,7 +2,7 @@ import { applySourceCommand, type SourceCommand } from "@/lib/source-commands";
 import type { CommandProps } from "@tiptap/core";
 import { sourceSelectionForSnapshot, renderedStateForSnapshot } from "@/lib/edit-selection";
 import { captureModeScroll, restoreModeScroll, modeScroller, sourceBlockOffsets, type ModeScrollAnchor } from "@/lib/mode-scroll";
-import { createEditHistory, recordSourceEdit, recordRenderedEdit, attachRenderedState, travelEditHistory, type EditHistory } from "@/lib/edit-history";
+import { createEditHistory, recordSourceEdit, recordRenderedEdit, attachRenderedState, travelEditHistory, matchesSavedView, rememberSavedView, type EditHistory } from "@/lib/edit-history";
 import type { EditorState } from "@tiptap/pm/state";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import type { Node as PMNode } from "@tiptap/pm/model";
@@ -37,7 +37,7 @@ import { revealInFileManager } from "@/lib/reveal";
 import { useZoom } from "@/hooks/use-zoom";
 import { TabBar, type TabAction } from "@/components/TabBar";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
-import { createFile, createFolder, exportAsHtml, exportAsPdf, isPathAuthorizationError, isPathUnavailableError, openFile, pathExists, readFileByPath, renamePath, saveFileAs, saveToFile, trashPath } from "@/lib/file-system";
+import { createFile, createFolder, exportAsHtml, exportAsPdf, isPathAuthorizationError, isPathUnavailableError, isSaveAsPending, openFile, pathExists, readFileByPath, renamePath, saveFileAs, saveToFile, trashPath } from "@/lib/file-system";
 import { ensureMdExtension, joinPath, parentPath, targetDirForEntry, validateName } from "@/lib/file-tree-ops";
 import {
   createUpdateCheckCoordinator,
@@ -75,7 +75,7 @@ import {
 } from "@/lib/restore-failure";
 import { confirmModal, isModalOpen, messageModal, promptModal } from "@/lib/modal";
 import { normalizeUrl, wordRangeAt } from "@/lib/links";
-import { splitFrontmatter, joinFrontmatter } from "@/lib/frontmatter";
+import { splitFrontmatter } from "@/lib/frontmatter";
 import {
   computeDocumentTextStats,
   computeMarkdownTextStats,
@@ -145,7 +145,6 @@ export function App() {
   const { snippets, addSnippet, updateSnippet, deleteSnippet, resetSnippets } = useSnippets();
   // Source-mode caret captured at Ctrl+Space (before the picker steals focus).
   const sourceCaretRef = useRef<{ start: number; end: number } | null>(null);
-  const lastSearchTermRef = useRef("");
   const [sourceMode, setSourceMode] = useState(false);
   const [sourceMarkdown, setSourceMarkdown] = useState("");
   // Markdown captured when entering source mode, to detect a no-op toggle.
@@ -155,9 +154,9 @@ export function App() {
   const { fullWidth, toggleFullWidth } = useFullWidth();
   const { lineNumbers, toggleLineNumbers } = useLineNumbers();
   const { zoom, zoomIn, zoomOut, resetZoom } = useZoom();
-  const fileState = useFileState();
   const { recentFiles, addRecentFile, removeRecentFile } = useRecentFiles();
   const fileTabs = useFileTabs();
+  const fileState = useFileState(fileTabs);
 
   // Keep native resizing aligned with the collapsible layout. A static 900px
   // minimum wastes space while the sidebar is closed; a static 640px minimum
@@ -213,8 +212,8 @@ export function App() {
   const savedFrontmatterRef = useRef<string>("");
   const revertCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Word/char baseline derived from the active buffer's authoritative saved
-  // bytes. It advances only when savedContent does (open, successful save or
-  // autosave, tab restore), never on a failed/cancelled/superseded write.
+  // bytes. A completed write can advance the disk baseline even if the user
+  // has typed again. Failed and cancelled writes never advance it.
   const [statsBaseline, setStatsBaseline] = useState<TextStats | null>(null);
   // Find/replace UI state per tab (session-only) — Ctrl+F/Ctrl+H recall what
   // was last typed for the active tab.
@@ -275,22 +274,24 @@ export function App() {
       // Debounced revert check: if the doc returns to the saved baseline
       // (undo past every change), clear the dirty flag — nothing to save.
       if (revertCheckTimerRef.current) clearTimeout(revertCheckTimerRef.current);
+      const revision = fileState.getContentRevision();
       revertCheckTimerRef.current = setTimeout(() => {
         // canRevertClean: a detached buffer (file trashed) keeps a stale
         // baseline that may still match — matching must NOT clear the
         // unsaved-changes guard there (the buffer can be the only copy).
-        const fs = fileStateRef.current;
+        const fs = fileStateRef.current.getCurrentState();
         if (
+          fs.isDirty && revision === fileStateRef.current.getContentRevision() &&
           canRevertClean(fs.filePath, fs.savedContent) &&
-          (editHistoryRef.current.current.origin !== "source" || editHistoryRef.current.current.text === textareaText(fs.savedContent)) &&
           docMatchesSaved(
             ed.state.doc,
             savedDocRef.current,
             frontmatterRef.current,
             savedFrontmatterRef.current,
-          )
+          ) &&
+          matchesSavedView(editHistoryRef.current, fs.savedContent)
         ) {
-          fs.markClean();
+          fileStateRef.current.markClean();
         }
       }, REVERT_CHECK_MS);
     },
@@ -310,18 +311,15 @@ export function App() {
     },
   });
 
-  // Single serialize point for the rendered editor's full markdown (frontmatter
-  // re-joined) — the registration accessors, source-mode entry serialize, and
-  // the saved-doc baseline effect all read through this.
-  const getEditorMarkdown = useCallback(
-    () =>
-      editor
-        ? (editHistoryRef.current.current.rendered?.doc === editor.state.doc
-          ? editHistoryRef.current.current.text
-          : joinFrontmatter(frontmatterRef.current, editor.storage.markdown.getMarkdown() as string))
-        : "",
-    [editor],
-  );
+  // A command can change the view with emitUpdate=false. Catch up the
+  // source-backed history at the read boundary too. This is a no-op for
+  // the usual case where onUpdate already recorded this document.
+  const getEditorMarkdown = useCallback(() => {
+    if (!editor) return "";
+    const history = editHistoryRef.current;
+    recordRenderedEdit(history, editor, frontmatterRef.current);
+    return history.current.text;
+  }, [editor]);
 
   // Source mode owns a raw Markdown textarea, but its status-bar counts must
   // mean the same thing as rendered mode. Tokenize in a lazy Web Worker — never
@@ -370,14 +368,20 @@ export function App() {
   useEffect(() => {
     if (!editor) return;
     if (!editHistoryRef.current.current.rendered) attachRenderedState(editHistoryRef.current.current, editor.state);
-    fileState.registerGetMarkdown(() =>
-      currentMarkdown(sourceModeRef.current, sourceMarkdownRef.current, getEditorMarkdown),
-    );
+    fileState.registerGetMarkdown(() => {
+      // A saved revision must remain reachable by undo, including when the
+      // next character arrives before this write has been acknowledged.
+      editHistoryRef.current.group = undefined;
+      return currentMarkdown(sourceModeRef.current, sourceMarkdownRef.current, getEditorMarkdown);
+    });
     fileState.registerSetContent(
       (md: string, fileDir: string, docJSON?: JSONContent, isDirty?: boolean, editorState?: EditorState, editHistory?: EditHistory) => {
+        // A check queued by the departing editor must not advance this
+        // buffer's revision while a close/save confirmation is open.
+        if (revertCheckTimerRef.current) clearTimeout(revertCheckTimerRef.current);
         fileDirRef.current = fileDir;
         const { frontmatter, body } = splitFrontmatter(md);
-        frontmatterRef.current = frontmatter;
+        frontmatterRef.current = textareaText(frontmatter);
         // Restore this tab's history, or start fresh for a disk load.
         // Never retain the departing tab's undo stack (see editor-load.ts).
         // Fast path: when the tab carries a cached PM JSON doc (set on switch-away),
@@ -434,13 +438,12 @@ export function App() {
     // Never clean in source mode — the predicate can't see the textarea.
     fileTabs.registerIsClean(() =>
       editorBufferIsClean(sourceModeRef.current, () =>
-        (editHistoryRef.current.current.origin !== "source" || editHistoryRef.current.current.text === textareaText(fileStateRef.current.savedContent)) &&
         docMatchesSaved(
           editor.state.doc,
           savedDocRef.current,
           frontmatterRef.current,
           savedFrontmatterRef.current,
-        ),
+        ) && matchesSavedView(editHistoryRef.current, fileStateRef.current.getCurrentState().savedContent),
       ),
     );
   }, [
@@ -465,7 +468,10 @@ export function App() {
   useEffect(() => {
     if (!editor) return;
     const { frontmatter, body } = splitFrontmatter(fileState.savedContent);
-    savedFrontmatterRef.current = frontmatter;
+    savedFrontmatterRef.current = textareaText(frontmatter);
+    // A first save can append a final newline without modifying the
+    // editor or its undo history. Bind this exception to that disk version.
+    if (!fileState.isDirty) rememberSavedView(editHistoryRef.current, fileState.savedContent);
     // A clean rendered buffer IS the saved state — that is what clean means —
     // so share the editor's own doc without asking. Source mode is the exception
     // after a save because its textarea advances while the detached editor does not.
@@ -545,6 +551,23 @@ export function App() {
     [],
   );
 
+  // A picker, disk read or second-instance notification may outlive a
+  // concurrent Save As. Resolve the live owner again at the commit point.
+  const openLoadedFile = useCallback((name: string, path: string, content: string) => {
+    const ft = fileTabsRef.current;
+    const fs = fileStateRef.current;
+    if (isSaveAsPending(path)) return;
+    const existing = ft.getTabsSnapshot().find((tab) => samePath(tab.filePath, path));
+    if (existing?.isHydrated) {
+      const switched = ft.switchTab(existing.id);
+      if (switched) fs.restoreState(switched);
+      return;
+    }
+    const { tab } = ft.openInTab(name, path, content);
+    if (!tab.isHydrated) ft.hydrateTab(tab.id, content);
+    void fs.handleOpenByPath(path, content);
+  }, []);
+
   // Startup owner: restore persisted tabs from disk, then open the file the OS
   // handed us (CLI argument / file association).
   //
@@ -601,13 +624,7 @@ export function App() {
         const { invoke } = await import("@tauri-apps/api/core");
         const file = await invoke<{ path: string; name: string; content: string } | null>("get_opened_file");
         if (file && isCurrent()) {
-          const { tab } = ft.openInTab(file.name, file.path, file.content);
-          // openInTab's matched-existing branch activates a tab without writing
-          // content, so a restored tab would still read as unhydrated while the
-          // editor showed this document — the state that lets a later switch
-          // bind a blank buffer to a real path. Give it the bytes.
-          if (!tab.isHydrated) ft.hydrateTab(tab.id, file.content);
-          fs.handleOpenByPath(file.path, file.content);
+          openLoadedFile(file.name, file.path, file.content);
         }
       } catch (error) {
         openFailure = error;
@@ -636,7 +653,7 @@ export function App() {
         try {
           const content = await readFileByPath(activeTab.filePath);
           if (!isCurrent()) return;
-          if (ft.hydrateTab(activeTab.id, content, revision)) {
+          if (ft.hydrateTab(activeTab.id, content, revision) && ft.getActiveTabId() === activeTab.id) {
             fs.handleOpenByPath(activeTab.filePath, content);
             requestAnimationFrame(() => {
               if (!isCurrent()) return;
@@ -648,7 +665,10 @@ export function App() {
           const kind = isCurrent() ? await recordFailure(activeTab, error) : null;
           // recordFailure awaits; a newer load may have taken over meanwhile.
           if (!isCurrent()) return;
-          if (kind === "unavailable") {
+          if (ft.getActiveTabId() !== activeTab.id) {
+            // The user started a new scratch buffer during this read.
+            if (kind !== "unavailable") ft.closeTab(activeTab.id);
+          } else if (kind === "unavailable") {
             // Keep the tab — the file is fine, the drive is not — but do not let
             // it stay ACTIVE over the blank startup buffer: switching to a tab
             // that is already active is a no-op, so it could never reload, and
@@ -709,7 +729,7 @@ export function App() {
         );
       }
     })();
-  }, [editor]);
+  }, [editor, openLoadedFile]);
 
   // Single-instance listener — registers once, uses refs for current state.
   useEffect(() => {
@@ -747,8 +767,7 @@ export function App() {
         const content = await readFileByPath(filePath);
         if (!bufferLoadGuardRef.current.isCurrent(request)) return;
         const name = filePath.split(/[/\\]/).pop() ?? "untitled.md";
-        ft.openInTab(name, filePath, content);
-        await fs.handleOpenByPath(filePath, content);
+        openLoadedFile(name, filePath, content);
       } catch {
         // The file may have been removed between the OS event and this read.
       }
@@ -787,7 +806,7 @@ export function App() {
     })();
 
     return () => { cancelled = true; unlisten?.(); };
-  }, [editor]);
+  }, [editor, openLoadedFile]);
 
   const pendingModeScrollRef = useRef<{
     tabId: string;
@@ -867,28 +886,17 @@ export function App() {
       recordSourceEdit(editHistoryRef.current, md);
       sourceMarkdownRef.current = md;
       setSourceMarkdown(md);
-      // SourceEditor is controlled by React. Refresh search from the same
-      // onChange path, after this state update commits, instead of attaching a
-      // competing native input listener that can reset Enter to EOF.
-      queueMicrotask(() => {
-        const backend = searchBackendRef.current;
-        if (sourceModeRef.current && backend?.getState().count) backend.refresh();
-      });
-      const fs = fileStateRef.current;
+      const fs = fileStateRef.current.getCurrentState();
       // Every textarea mutation advances the save revision, even if it happens
       // to return to the saved bytes and clears dirty immediately afterward.
       // Otherwise an in-flight write could settle the newer buffer as clean.
       fileState.markDirty();
       fileTabsRef.current.markTabDirty();
-      const isDirty =
-        sourceModeIsDirty(
-          md,
-          fs.savedContent,
-          sourceEntryMdRef.current,
-          sourceEntryDirtyRef.current,
-          sourceEntrySavedRef.current,
-        ) || !canRevertClean(fs.filePath, fs.savedContent);
-      if (!isDirty) fileState.markClean();
+      const saved = textareaText(fs.savedContent);
+      const matches = matchesSavedView(editHistoryRef.current, fs.savedContent, saved) ||
+        !sourceModeIsDirty(md, saved, sourceEntryMdRef.current, sourceEntryDirtyRef.current,
+          textareaText(sourceEntrySavedRef.current));
+      if (matches && canRevertClean(fs.filePath, fs.savedContent)) fileState.markClean();
       // Word/char counting walks the whole buffer. Running it per keystroke cost
       // tens of milliseconds a character on a large document, to update a status
       // bar nobody reads mid-word. Coalesce to the end of the typing burst.
@@ -932,8 +940,8 @@ export function App() {
       // TipTap omits onUpdate in that case, but this is still an unsaved edit.
       fileState.markDirty();
       fileTabsRef.current.markTabDirty();
-      const fs = fileStateRef.current;
-      if (canRevertClean(fs.filePath, fs.savedContent) && target.text === textareaText(fs.savedContent)) fileState.markClean();
+      const fs = fileStateRef.current.getCurrentState();
+      if (canRevertClean(fs.filePath, fs.savedContent) && matchesSavedView(history, fs.savedContent)) fileState.markClean();
     }
     return true;
   };
@@ -1010,8 +1018,10 @@ export function App() {
   // highlights. activeTabId is an intentional cache-bust: a fresh tab starts
   // with a fresh search, matching the per-tab panel state recall.
   const searchBackend = useMemo<SearchBackend | null>(() => {
+    const recall = findStateMapRef.current.get(fileTabs.activeTabId);
     if (sourceMode) {
       return textareaSearchBackend({
+        recall,
         getText: () => sourceMarkdownRef.current,
         setText: (t) => handleSourceMarkdownChangeRef.current(t),
         getTextarea: () =>
@@ -1020,11 +1030,20 @@ export function App() {
         listenToInput: false,
       });
     }
-    return editor ? editorSearchBackend(editor) : null;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- activeTabId busts the cache on tab switch
+    return editor ? editorSearchBackend(editor, recall) : null;
   }, [sourceMode, editor, fileTabs.activeTabId]);
   const searchBackendRef = useRef(searchBackend);
   searchBackendRef.current = searchBackend;
+  // F3 can activate search even when there is no mounted panel to clean up.
+  useEffect(() => () => {
+    if (!editor?.isDestroyed) searchBackend?.clear();
+  }, [editor, searchBackend]);
+
+  // Cover reload, undo and programmatic changes as well as typing, including
+  // queries that had zero matches. The backend also validates on replacement.
+  useEffect(() => {
+    if (sourceMode) searchBackend?.refresh();
+  }, [sourceMode, sourceMarkdown, searchBackend]);
 
   // Source-mode outline: parse headings live from the textarea buffer (the PM
   // doc is stale there). Offsets shift by the frontmatter prefix so a click
@@ -1108,7 +1127,7 @@ export function App() {
       ? renderSourceHtml(editor, splitFrontmatter(sourceMarkdown).body) ?? editor.getHTML()
       : editor.getHTML();
     try {
-      await exportAsHtml(html, fileState.fileName);
+      await exportAsHtml(html, fileState.fileName, fileTabsRef.current.isPathOpen);
     } catch {
       await messageModal("The HTML export could not be saved.", {
         title: "Export Failed",
@@ -1192,26 +1211,19 @@ export function App() {
   const handleSwitchTab = useCallback(
     async (tabId: string) => {
       const request = bufferLoadGuardRef.current.begin();
-      const target = fileTabsRef.current.tabs.find((tab) => tab.id === tabId);
-      if (!target || target.id === fileTabsRef.current.activeTabId) return;
+      const target = fileTabsRef.current.getTabsSnapshot().find((tab) => tab.id === tabId);
+      if (!target || target.id === fileTabsRef.current.getActiveTabId()) return;
 
       // Never make an unloaded tab active before its content is ready. Doing so
       // leaves the old editor buffer visible under the new tab id; a second
       // click then snapshots that old buffer into the wrong tab. The request
       // guard also makes an older slow/UNC read inert after a newer selection.
-      let ready = target;
       if (!target.isHydrated && target.filePath) {
         try {
+          const revision = fileTabsRef.current.getTabRevision(target.id);
           const content = await readFileByPath(target.filePath);
           if (!bufferLoadGuardRef.current.isCurrent(request)) return;
-          fileTabsRef.current.hydrateTab(target.id, content);
-          ready = {
-            ...target,
-            content,
-            savedContent: content,
-            isDirty: false,
-            docJSON: undefined,
-          };
+          if (!fileTabsRef.current.hydrateTab(target.id, content, revision)) return;
         } catch {
           if (bufferLoadGuardRef.current.isCurrent(request)) {
             await messageModal(`"${target.fileName}" could not be opened.`, {
@@ -1224,7 +1236,7 @@ export function App() {
       }
       if (
         !bufferLoadGuardRef.current.isCurrent(request) ||
-        !fileTabsRef.current.tabs.some((tab) => tab.id === tabId)
+        !fileTabsRef.current.getTabsSnapshot().some((tab) => tab.id === tabId)
       ) {
         return;
       }
@@ -1241,11 +1253,11 @@ export function App() {
       const departingScroll = scrollEl?.scrollTop ?? 0;
       const switched = fileTabsRef.current.switchTab(tabId, departingScroll);
       if (!switched) return;
-      fileStateRef.current.restoreState(ready);
+      fileStateRef.current.restoreState(switched);
       requestAnimationFrame(() => {
         if (!bufferLoadGuardRef.current.isCurrent(request)) return;
         const el = modeScroller(sourceModeRef.current);
-        if (el) el.scrollTop = ready.scrollTop;
+        if (el) el.scrollTop = switched.scrollTop;
       });
     },
     [],
@@ -1254,7 +1266,8 @@ export function App() {
   const saveActiveTab = useCallback(async (saveAs = false): Promise<boolean> => {
     const ft = fileTabsRef.current;
     const fs = fileStateRef.current;
-    const tabId = ft.activeTabId;
+    const tabId = ft.getActiveTabId();
+    if (!ft.getTabsSnapshot().find((tab) => tab.id === tabId)?.isHydrated) return false;
     const revision = ft.getTabRevision(tabId);
     const beforeSave = fs.getCurrentState();
     const owner = { tabId, revision };
@@ -1264,6 +1277,10 @@ export function App() {
       let savedRevision = revision;
       try {
         outcome = await (saveAs ? fs.handleSaveAs() : fs.handleSave());
+        // A newer manual save already owns the next write and any notice.
+        // A reload of the same path is a different document generation.
+        if (outcome === "superseded" && (activeSaveOwnerRef.current !== owner ||
+            fs.getCurrentState().openCount !== beforeSave.openCount)) return false;
         // A keystroke landing during the write supersedes it: the bytes reached
         // disk but newer ones exist, so the buffer is still dirty. Callers only
         // see a boolean, so this aborted a close or a Save All with no message
@@ -1291,7 +1308,10 @@ export function App() {
       // Switching tabs while the write was pending makes the active hook state
       // belong to a different document. It is neither a failure nor an excuse
       // to save/announce against that later tab.
-      if (outcome === "superseded" && ft.getActiveTabId() !== tabId) return false;
+      if (outcome === "conflict" && activeSaveOwnerRef.current?.tabId === tabId &&
+          activeSaveOwnerRef.current !== owner) return false;
+      if (outcome === "superseded" && (ft.getActiveTabId() !== tabId ||
+          activeSaveOwnerRef.current !== owner || !fs.getCurrentState().isDirty)) return false;
       if (outcome !== "written") {
         // A real write failure is worth interrupting for — including when the
         // document had no path yet, which the old has-a-path gate silently
@@ -1303,8 +1323,8 @@ export function App() {
           await messageModal(failure, { title: "Save Failed", kind: "error" });
         } else if (outcome === "superseded") {
           await messageModal(
-            `"${beforeSave.fileName}" was saved, but you have edited it again since. Save once more to store those changes.`,
-            { title: "Saved — Newer Changes Pending", kind: "info" },
+            `"${beforeSave.fileName}" changed during the save. Save again to store the latest changes.`,
+            { title: "Save Interrupted", kind: "info" },
           );
         }
         return false;
@@ -1323,6 +1343,26 @@ export function App() {
   }, []);
   const saveActiveTabAs = useCallback(() => saveActiveTab(true), [saveActiveTab]);
 
+  // The user's choice must apply to the bytes at prompt time. In particular
+  // an idle timer must not publish a draft during Don't Save or Discard.
+  const withAutoSavePaused = useCallback(async (operation: () => Promise<void>) => {
+    const fs = fileStateRef.current;
+    const pause = fs.pauseAutoSave();
+    try {
+      await operation();
+    } finally {
+      fs.resumeAutoSave(pause);
+    }
+  }, []);
+
+  const closeBlockedByWrite = useCallback((tabId?: string) => {
+    if (!fileStateRef.current.hasPendingWrites(tabId)) return false;
+    void messageModal("A save is still in progress. Close again after it finishes.", {
+      title: "Save in Progress", kind: "info",
+    });
+    return true;
+  }, []);
+
   /** Ask before a reload throws away unsaved edits. True means go ahead. */
   const confirmDiscardForReload = useCallback(async (candidates: FileTab[]): Promise<boolean> => {
     const ft = fileTabsRef.current;
@@ -1334,6 +1374,8 @@ export function App() {
       ).map((tab) => tab.fileName),
     );
     if (!prompt) return true;
+    const active = ft.getActiveTabId();
+    const revision = fileStateRef.current.getContentRevision();
     const choice = await confirmModal({
       title: prompt.title,
       message: prompt.message,
@@ -1343,16 +1385,43 @@ export function App() {
         { label: "Cancel", value: "cancel" },
       ],
     });
-    return choice === "discard";
+    return choice === "discard" && active === ft.getActiveTabId() &&
+      revision === fileStateRef.current.getContentRevision();
+  }, []);
+
+  const saveInactiveTab = useCallback(async (
+    tab: FileTab, revision: number, stillRequested: () => boolean = () => true,
+  ): Promise<boolean> => {
+    const ft = fileTabsRef.current;
+    const live = () => ft.getTabsSnapshot().find((t) => t.id === tab.id);
+    const isCurrent = () => stillRequested() && ft.getActiveTabId() !== tab.id &&
+      ft.getTabRevision(tab.id) === revision && live()?.isDirty === true && tab.isHydrated;
+    const fs = fileStateRef.current;
+    const result = await saveBackgroundTab(tab, {
+      saveToFile: (...args) => fs.trackWrite(tab.id, saveToFile(...args)),
+      saveFileAs: (...args) => fs.trackWrite(tab.id, saveFileAs(...args)),
+      getBaseline: () => live()!.savedContent,
+      isOpen: (path) => ft.isPathOpen(path, tab.id),
+      published: (path, expected, content) => {
+        if (ft.getLoadRevision(tab.id) === tab.loadRevision) fs.published(tab.id, path, expected, content);
+      },
+    }, isCurrent);
+    if (!result.saved) {
+      const failure = saveOutcomeMessage(result.outcome, tab.fileName);
+      if (failure) await messageModal(failure, { title: "Save Failed", kind: "error" });
+      return false;
+    }
+    return isCurrent() && ft.markTabSaved(tab.id, { ...result.saved, expectedRevision: revision });
   }, []);
 
   const handleCloseTab = useCallback(
-    async (tabId: string, options: CloseTabOptions = {}) => {
+    (tabId: string, options: CloseTabOptions = {}) => withAutoSavePaused(async () => {
       const request = bufferLoadGuardRef.current.begin();
       const ft = fileTabsRef.current;
       const activeTabId = ft.getActiveTabId();
       const fs = fileStateRef.current;
       const activeBufferDirty = fs.getCurrentState().isDirty;
+      const revision = ft.getTabRevision(tabId);
       let closingContentRevision = tabId === activeTabId
         ? fs.getContentRevision()
         : null;
@@ -1374,7 +1443,8 @@ export function App() {
         });
         if (
           !bufferLoadGuardRef.current.isCurrent(request) ||
-          !fileTabsRef.current.getTabsSnapshot().some((candidate) => candidate.id === tabId) ||
+          !ft.getTabsSnapshot().some((candidate) => candidate.id === tabId) ||
+          (closingContentRevision === null && ft.getTabRevision(tabId) !== revision) ||
           (closingContentRevision !== null &&
             (fileTabsRef.current.getActiveTabId() !== tabId ||
               fileStateRef.current.getContentRevision() !== closingContentRevision))
@@ -1390,20 +1460,7 @@ export function App() {
             // owned by this close continuation.
             closingContentRevision = fileStateRef.current.getContentRevision();
           } else {
-            const revision = fileTabsRef.current.getTabRevision(tab.id);
-            const result = await saveBackgroundTab(tab, { saveToFile, saveFileAs }, () => (
-              bufferLoadGuardRef.current.isCurrent(request) &&
-              fileTabsRef.current.getTabRevision(tab.id) === revision
-            ));
-            if (!result.saved) {
-              // A real write failure here used to abort the close in silence.
-              const failure = saveOutcomeMessage(result.outcome, tab.fileName);
-              if (failure) await messageModal(failure, { title: "Save Failed", kind: "error" });
-              return;
-            }
-            if (!fileTabsRef.current.markTabSaved(tab.id, { ...result.saved, expectedRevision: revision })) {
-              return;
-            }
+            if (!await saveInactiveTab(tab, revision, () => bufferLoadGuardRef.current.isCurrent(request))) return;
           }
         } else if (choice !== "discard") {
           return; // Cancel or dismissed — abort the close.
@@ -1411,7 +1468,7 @@ export function App() {
       }
       if (
         !bufferLoadGuardRef.current.isCurrent(request) ||
-        !fileTabsRef.current.tabs.some((candidate) => candidate.id === tabId) ||
+        !fileTabsRef.current.getTabsSnapshot().some((candidate) => candidate.id === tabId) ||
         (closingContentRevision !== null &&
           (fileTabsRef.current.getActiveTabId() !== tabId ||
             fileStateRef.current.getContentRevision() !== closingContentRevision))
@@ -1419,26 +1476,19 @@ export function App() {
         return;
       }
 
-      const currentTabs = fileTabsRef.current.tabs;
-      const closingActive = tabId === fileTabsRef.current.activeTabId;
+      const currentTabs = ft.getTabsSnapshot();
+      const closingActive = tabId === ft.getActiveTabId();
       const closeIndex = currentTabs.findIndex((candidate) => candidate.id === tabId);
       const remaining = currentTabs.filter((candidate) => candidate.id !== tabId);
       const planned = closingActive && remaining.length > 0
         ? remaining[Math.min(closeIndex, remaining.length - 1)] ?? null
         : null;
-      let ready = planned;
-      if (planned && !planned.content && planned.filePath) {
+      if (planned && !planned.isHydrated && planned.filePath) {
         try {
+          const revision = fileTabsRef.current.getTabRevision(planned.id);
           const content = await readFileByPath(planned.filePath);
           if (!bufferLoadGuardRef.current.isCurrent(request)) return;
-          fileTabsRef.current.hydrateTab(planned.id, content);
-          ready = {
-            ...planned,
-            content,
-            savedContent: content,
-            isDirty: false,
-            docJSON: undefined,
-          };
+          if (!fileTabsRef.current.hydrateTab(planned.id, content, revision)) return;
         } catch {
           if (bufferLoadGuardRef.current.isCurrent(request)) {
             await messageModal(`"${planned.fileName}" could not be opened.`, {
@@ -1458,17 +1508,18 @@ export function App() {
         return;
       }
 
+      if (closeBlockedByWrite(tabId)) return;
       const { switchTo } = fileTabsRef.current.closeTab(tabId);
       if (switchTo) {
-        fileStateRef.current.restoreState(ready ?? switchTo);
+        fileStateRef.current.restoreState(switchTo);
         requestAnimationFrame(() => {
           if (!bufferLoadGuardRef.current.isCurrent(request)) return;
           const el = modeScroller(sourceModeRef.current);
-          if (el) el.scrollTop = (ready ?? switchTo).scrollTop;
+          if (el) el.scrollTop = switchTo.scrollTop;
         });
       }
-    },
-    [saveActiveTab],
+    }),
+    [closeBlockedByWrite, saveActiveTab, saveInactiveTab, withAutoSavePaused],
   );
   handleCloseTabRef.current = handleCloseTab;
 
@@ -1502,37 +1553,22 @@ export function App() {
       if (!await saveActiveTab()) return false;
     }
 
-    // From the LIVE snapshot, after that await. `ft.tabs` is the array from the
-    // render this callback was created in; the active save has since mutated
-    // tabsRef and queued a render it will never reflect. Worse, the tab OBJECTS
-    // in it carry the content from that old render, and saveBackgroundTab writes
-    // tab.content — so a buffer edited between the render and this point would
-    // have had its older bytes written to disk. The revision guard cannot catch
-    // that: `revision` is read live here, so it matches the live value and the
-    // write proceeds with the stale object.
+    // Bind every snapshot to its revision at the same instant. An earlier
+    // tab's awaited save can outlive an edit, switch or reload of a later one.
     const dirtyTabs = ft
       .getTabsSnapshot()
-      .filter((tab) => tab.isDirty && tab.id !== activeTabId);
-    for (const tab of dirtyTabs) {
-      const revision = ft.getTabRevision(tab.id);
-      const result = await saveBackgroundTab(tab, { saveToFile, saveFileAs }, () => (
-        fileTabsRef.current.getTabRevision(tab.id) === revision
-      ));
-      if (!result.saved) {
-        // Save All stopping dead with no explanation is why this outcome exists.
-        const failure = saveOutcomeMessage(result.outcome, tab.fileName);
-        if (failure) await messageModal(failure, { title: "Save Failed", kind: "error" });
-        return false;
-      }
-      if (!ft.markTabSaved(tab.id, { ...result.saved, expectedRevision: revision })) return false;
+      .filter((tab) => tab.isDirty && tab.id !== activeTabId)
+      .map((tab) => ({ tab, revision: ft.getTabRevision(tab.id) }));
+    for (const { tab, revision } of dirtyTabs) {
+      if (!await saveInactiveTab(tab, revision, () => ft.getActiveTabId() === activeTabId)) return false;
     }
     // Read the synchronous snapshot: markTabSaved has already settled there,
     // while the rendered array still carries the pre-save dirty flags.
     return !fileTabsRef.current.getTabsSnapshot().some((tab) => tab.isDirty) &&
       !fileStateRef.current.getCurrentState().isDirty;
-  }, [saveActiveTab]);
+  }, [saveActiveTab, saveInactiveTab]);
 
-  const handleCloseAllTabs = useCallback(async () => {
+  const handleCloseAllTabs = useCallback(() => withAutoSavePaused(async () => {
     const request = bufferLoadGuardRef.current.begin();
     const ft = fileTabsRef.current;
     let closingContentRevision = fileStateRef.current.getContentRevision();
@@ -1575,10 +1611,11 @@ export function App() {
     ) {
       return;
     }
+    if (closeBlockedByWrite()) return;
     bufferLoadGuardRef.current.invalidate();
     const { switchTo } = fileTabsRef.current.closeAllTabs();
     fileStateRef.current.restoreState(switchTo);
-  }, [saveAllDirtyTabs]);
+  }), [closeBlockedByWrite, saveAllDirtyTabs, withAutoSavePaused]);
 
   // Desktop quit guard.
   //
@@ -1614,11 +1651,15 @@ export function App() {
           ft.getActiveTabId(),
           fileStateRef.current.getCurrentState().isDirty,
         );
-        if (dirty.length === 0) return;
+        if (dirty.length === 0) {
+          if (closeBlockedByWrite()) event.preventDefault();
+          return;
+        }
         // Hold the window open while we ask; destroy() below bypasses this
         // handler so the second pass cannot re-prompt.
         event.preventDefault();
         quitFlowInFlightRef.current = true;
+        const pause = fileStateRef.current.pauseAutoSave();
         const request = bufferLoadGuardRef.current.begin();
         let closingContentRevision = fileStateRef.current.getContentRevision();
         try {
@@ -1656,6 +1697,7 @@ export function App() {
           ) {
             return;
           }
+          if (closeBlockedByWrite()) return;
           quitConfirmedRef.current = true;
           try {
             await appWindow.destroy();
@@ -1666,6 +1708,7 @@ export function App() {
             await appWindow.close();
           }
         } finally {
+          fileStateRef.current.resumeAutoSave(pause);
           quitFlowInFlightRef.current = false;
         }
       });
@@ -1676,7 +1719,7 @@ export function App() {
     })();
 
     return () => { cancelled = true; unlisten?.(); };
-  }, [saveAllDirtyTabs]);
+  }, [closeBlockedByWrite, saveAllDirtyTabs]);
 
   const handleNewTab = useCallback(() => {
     bufferLoadGuardRef.current.invalidate();
@@ -1704,14 +1747,13 @@ export function App() {
     }
     if (!opened || !bufferLoadGuardRef.current.isCurrent(request)) return;
 
-    const existing = fileTabsRef.current.tabs.find((tab) => samePath(tab.filePath, opened.path));
+    const existing = fileTabsRef.current.getTabsSnapshot().find(tab => samePath(tab.filePath, opened.path));
     if (existing) {
       await handleSwitchTab(existing.id);
       return;
     }
-    fileTabsRef.current.openInTab(opened.name, opened.path, opened.content);
-    await fileStateRef.current.handleOpenByPath(opened.path, opened.content);
-  }, [handleSwitchTab]);
+    openLoadedFile(opened.name, opened.path, opened.content);
+  }, [handleSwitchTab, openLoadedFile]);
 
   const handleReopenClosedTab = useCallback(async () => {
     const request = bufferLoadGuardRef.current.begin();
@@ -1729,8 +1771,7 @@ export function App() {
         fileTabsRef.current.restoreClosedTab(tab);
         return;
       }
-      const { tab: inserted } = fileTabsRef.current.openInTab(tab.fileName, tab.filePath, content);
-      fileStateRef.current.restoreState(inserted);
+      openLoadedFile(tab.fileName, tab.filePath, content);
       requestAnimationFrame(() => {
         if (!bufferLoadGuardRef.current.isCurrent(request)) return;
         const el = modeScroller(sourceModeRef.current);
@@ -1739,7 +1780,7 @@ export function App() {
     } catch {
       // File is gone — silently drop. The stack entry is already popped.
     }
-  }, []);
+  }, [openLoadedFile]);
 
   const cycleTab = useCallback(
     (direction: 1 | -1) => {
@@ -1891,7 +1932,7 @@ export function App() {
             e.preventDefault();
             if (e.shiftKey) {
               // Ctrl+Shift+R: reload all tabs from disk
-              (async () => {
+              void withAutoSavePaused(async () => {
                 if (!(await confirmDiscardForReload(fileTabsRef.current.getTabsSnapshot()))) return;
                 const request = bufferLoadGuardRef.current.begin();
                 const ft = fileTabsRef.current;
@@ -1920,14 +1961,14 @@ export function App() {
                     }
                   } catch { /* file gone */ }
                 }
-              })();
+              });
             } else {
               // Ctrl+R: reload active tab from disk
-              const active = fileTabsRef.current.tabs.find(
-                (t) => t.id === fileTabsRef.current.activeTabId,
+              const active = fileTabsRef.current.getTabsSnapshot().find(
+                (t) => t.id === fileTabsRef.current.getActiveTabId(),
               );
               if (active?.filePath) {
-                (async () => {
+                void withAutoSavePaused(async () => {
                   if (!(await confirmDiscardForReload([active]))) return;
                   const request = bufferLoadGuardRef.current.begin();
                   const ft = fileTabsRef.current;
@@ -1946,7 +1987,7 @@ export function App() {
                     }
                     await fs.handleOpenByPath(active.filePath!, content);
                   } catch { /* file gone */ }
-                })();
+                });
               }
             }
             break;
@@ -2060,13 +2101,9 @@ export function App() {
 
       if (e.key === "F3") {
         e.preventDefault();
-        // Backend-routed: works in both modes, panel open or closed (the
-        // backend retains the term; lastSearchTermRef covers a fresh backend).
         const backend = searchBackendRef.current;
-        if (!backend) return;
-        const fallback = lastSearchTermRef.current || undefined;
-        if (e.shiftKey) backend.findPrevious(fallback);
-        else backend.findNext(fallback);
+        if (e.shiftKey) backend?.findPrevious();
+        else backend?.findNext();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -2075,6 +2112,7 @@ export function App() {
     saveActiveTab,
     saveActiveTabAs,
     confirmDiscardForReload,
+    withAutoSavePaused,
     handleOpenFile,
     handleToggleSource,
     handleCloseTab,
@@ -2121,14 +2159,6 @@ export function App() {
       window.removeEventListener("keyup", sync, true);
       window.removeEventListener("blur", blur);
     };
-  }, []);
-
-  useEffect(() => {
-    const handler = (e: Event) => {
-      lastSearchTermRef.current = (e as CustomEvent).detail;
-    };
-    window.addEventListener("markd:search-term", handler);
-    return () => window.removeEventListener("markd:search-term", handler);
   }, []);
 
   // Detect external file modifications on the active tab via a NATIVE OS
@@ -2612,7 +2642,7 @@ export function App() {
     async (entry: { kind: string; name: string; path: string }) => {
       if (entry.kind !== "file") return;
       const request = bufferLoadGuardRef.current.begin();
-      const existing = fileTabsRef.current.tabs.find((t) => samePath(t.filePath, entry.path));
+      const existing = fileTabsRef.current.getTabsSnapshot().find((t) => samePath(t.filePath, entry.path));
       if (existing) {
         await handleSwitchTab(existing.id);
         return;
@@ -2630,16 +2660,15 @@ export function App() {
         return;
       }
       if (!bufferLoadGuardRef.current.isCurrent(request)) return;
-      fileTabsRef.current.openInTab(entry.name, entry.path, content);
-      await fileStateRef.current.handleOpenByPath(entry.path, content);
+      openLoadedFile(entry.name, entry.path, content);
     },
-    [handleSwitchTab],
+    [handleSwitchTab, openLoadedFile],
   );
 
   const handleRecentFileSelect = useCallback(
     async (file: { name: string; path: string }) => {
       const request = bufferLoadGuardRef.current.begin();
-      const existing = fileTabsRef.current.tabs.find((t) => samePath(t.filePath, file.path));
+      const existing = fileTabsRef.current.getTabsSnapshot().find((t) => samePath(t.filePath, file.path));
       if (existing) {
         await handleSwitchTab(existing.id);
         return;
@@ -2667,10 +2696,9 @@ export function App() {
         return;
       }
       if (!bufferLoadGuardRef.current.isCurrent(request)) return;
-      fileTabsRef.current.openInTab(file.name, file.path, content);
-      await fileStateRef.current.handleOpenByPath(file.path, content);
+      openLoadedFile(file.name, file.path, content);
     },
-    [handleOpenFile, handleSwitchTab, removeRecentFile],
+    [handleOpenFile, handleSwitchTab, openLoadedFile, removeRecentFile],
   );
 
   // File-tree CRUD from the sidebar context menu. The data-safety rule: when the
