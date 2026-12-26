@@ -2,7 +2,8 @@ import type { Editor } from "@tiptap/core";
 import type { EditorState, Transaction } from "@tiptap/pm/state";
 import { textareaText } from "./source-truth";
 import { joinFrontmatter } from "./frontmatter";
-import { preserveSource, type SourceBase } from "./source-preservation";
+import { movedSectionSource, preserveSource, type SourceBase } from "./source-preservation";
+import { SECTION_MOVE_META, type SectionMove } from "./section-commands";
 import { REPLACE_ALL_META, type Replacement } from "./text-search";
 
 /** One session-only history per tab, shared by both editing surfaces. Rendered
@@ -75,6 +76,19 @@ export function recordSourceEdit(history: EditHistory, text: string, start = tex
 }
 export function recordRenderedEdit(history: EditHistory, editor: Editor, frontmatter: string, transaction?: Transaction): void {
   const state = editor.state;
+  const move: SectionMove | undefined = transaction?.getMeta(SECTION_MOVE_META);
+  if (move && history.current.rendered) {
+    const text = movedSectionSource(editor, {
+      text: history.current.text, doc: history.current.rendered.doc,
+    }, state.doc, move);
+    if (text !== null) {
+      // Even identical rendered sections can use different source spellings.
+      // Make the reordered text the anchor for the next unrelated Rich edit.
+      const sourceBase = { text, doc: state.doc };
+      record(history, { text, rendered: state, origin: "rendered", start: 0, end: 0, sourceBase, projection: sourceBase });
+      return;
+    }
+  }
   if (history.current.rendered?.doc.eq(state.doc)) return;
   const doc = state.doc;
   const prior = history.current.rendered?.doc ?? transaction?.before;

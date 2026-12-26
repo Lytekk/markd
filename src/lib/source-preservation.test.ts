@@ -55,6 +55,52 @@ function replaceAll(replacement: string) {
 }
 
 describe("source-backed rendered history", () => {
+  it.each([0, 2])("keeps the original Markdown in both sibling subtrees when moving row %i", from => {
+    const a = '# Alpha\n\n[cat](https://example.com "hover")\n\n## child\n\n* [X] keep';
+    const b = '# Bravo\n\n[cat][id]\n\n## sub\n\n![alt][pic]';
+    const tail = '# Charlie\n\ntail\n\n[id]: https://example.org "ref title"\n[pic]: /p.png "picture"';
+    load([a, b, tail].join("\n\n"));
+    editor.on("update", ({ transaction }) => recordRenderedEdit(history, editor, "", transaction));
+    expect(editor.commands.moveSection(from, 2 - from)).toBe(true);
+    check([b, a, tail].join("\n\n"));
+    expect(editor.commands.moveSection(0, 2)).toBe(true);
+    check(original);
+  });
+
+  it("moves equal rendered sections with different spelling and keeps the result on the next edit", () => {
+    const a = "# Same\n\n[cat][id]";
+    const b = '# Same\n\n[cat](https://example.com "hover")';
+    const tail = '[id]: https://example.com "hover"\n\n# Last\n\nend';
+    load([a, b, tail].join("\n\n"));
+    editor.once("update", ({ transaction }) => recordRenderedEdit(history, editor, "", transaction));
+    expect(editor.commands.moveSection(0, 1)).toBe(true);
+    const reordered = [b, a, tail].join("\n\n");
+    check(reordered);
+    change("!");
+    check(reordered + "!");
+    expect(travelEditHistory(history, false)?.text).toBe(reordered);
+    expect(travelEditHistory(history, false)?.text).toBe(original);
+  });
+
+  it("keeps the section after a moved unterminated fence visible on reopen", () => {
+    load("# A\n\nfirst\n\n# B\n\n~~~md\nlast");
+    editor.once("update", ({ transaction }) => recordRenderedEdit(history, editor, "", transaction));
+    expect(editor.commands.moveSection(1, 0)).toBe(true);
+    expect(parseSavedDoc(editor, saved())?.eq(editor.state.doc)).toBe(true);
+  });
+
+  it("preserves the BOM, frontmatter, CRLF, references and internal spacing on a non-adjacent drag", () => {
+    const prefix = "\uFEFF---\r\na: 1\r\n---\r\n";
+    const a = "# A\r\nquoted \\*star\\*\r\n\r\n<!-- keep -->";
+    const b = "# B\r\n\r\n$z$\r\n## child\r\n\r\n[ref][id]";
+    const c = "# C\r\n\r\n* [X] a task";
+    const defs = '\r\n\r\n[id]: /keep "the title"\r\n';
+    load(prefix + [a, b, c].join("\r\n\r\n") + defs);
+    editor.once("update", ({ transaction }) => recordRenderedEdit(history, editor, prefix, transaction));
+    expect(editor.commands.moveSection(0, 3)).toBe(true);
+    check(prefix + [b, c, a].join("\r\n\r\n") + defs);
+  });
+
   it.each([
     ['inline title', '[link](https://example.com "hover")'],
     ['reference and definition', reference],

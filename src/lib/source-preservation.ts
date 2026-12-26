@@ -5,6 +5,7 @@ import { splitFrontmatter } from "./frontmatter";
 import { keepDefinitions, parseSource, type Definition } from "./markdown-references";
 import { escapeRegex, type Replacement } from "./text-search";
 import { lineStartOffsets } from "./textarea-metrics";
+import type { SectionMove } from "./section-commands";
 
 /** One immutable source/document pair, shared by a run of rendered edits. */
 export interface SourceBase {
@@ -36,6 +37,33 @@ export function sourceBlocks(editor: Editor, text: string, definitions?: Definit
 
 function serialize(editor: Editor, doc: PMNode): string {
   return editor.storage.markdown.serializer.serialize(doc);
+}
+
+// Outline rotates two adjacent ranges of whole blocks. A monotone diff sees
+// one of them as a deletion plus an insertion and would serialize it afresh,
+// losing the original reference syntax, escapes and other invisible markup.
+export function movedSectionSource(
+  editor: Editor, base: SourceBase, after: PMNode, { start, split, end }: SectionMove,
+): string | null {
+  const { doc: before, text } = base;
+  if (before.childCount !== after.childCount || start < 0 || start >= split ||
+      split >= end || end > before.childCount) return null;
+  // If a chained command also changed the document, use the regular diff.
+  for (let i = 0; i < before.childCount; i++) {
+    const target = i < start || i >= end ? i : i < split ? i + end - split : i - (split - start);
+    if (before.child(i) !== after.child(target)) return null;
+  }
+  const spans = sourceBlocks(editor, text);
+  if (spans.length !== before.childCount) return null;
+  const a = spans[start]!.start;
+  const b = spans[split - 1]!.end;
+  const c = spans[split]!.start;
+  const d = spans[end - 1]!.end;
+  // Leave the gap between sections (which can contain definitions) in
+  // place, and move the internal whitespace with its subtree.
+  const result = text.slice(0, a) + text.slice(c, d) + text.slice(b, c) + text.slice(a, b) + text.slice(d);
+  // An unterminated fence at EOF could now swallow the following section.
+  return parseSavedDoc(editor, splitFrontmatter(result).body)?.eq(after) ? result : null;
 }
 
 // A change to a text leaf can be smaller than the difference between two
