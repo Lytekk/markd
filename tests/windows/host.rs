@@ -9,8 +9,27 @@ static PENDING: AtomicUsize = AtomicUsize::new(0);
 impl Fixtures {
     fn file(&self, id: usize) -> PathBuf {
         assert!(id < 100);
-        self.0.join(format!("case{id}.md"))
+        match id {
+            40 | 45 => self.0.parent().unwrap().join(format!("case{id}.md")),
+            41 | 42 => self
+                .0
+                .join("old-folder")
+                .join("sub")
+                .join(format!("case{id}.md")),
+            43 | 44 => self
+                .0
+                .join("moved-folder")
+                .join("sub")
+                .join(format!("case{}.md", id - 2)),
+            _ => self.0.join(format!("case{id}.md")),
+        }
     }
+}
+
+#[tauri::command]
+fn open(app: tauri::AppHandle, root: State<'_, Fixtures>) -> String {
+    app.fs_scope().allow_directory(&root.0, true).unwrap();
+    root.0.to_str().unwrap().to_owned()
 }
 
 // Exercise normal save_target, scope checks and write_file with a scripted
@@ -40,6 +59,14 @@ fn fixture(
             .emit_to(tauri::EventTarget::window("main"), "tauri://focus", ())
             .unwrap(),
         "choose" => PICK.store(id, Ordering::SeqCst),
+        "children" => {
+            // Also called after the move to put identical bytes back at the
+            // old names. A stale save would pass a byte-only guard.
+            std::fs::create_dir(root.0.join("old-folder")).unwrap();
+            std::fs::create_dir(root.0.join("old-folder/sub")).unwrap();
+            std::fs::write(root.file(41), "original A").unwrap();
+            std::fs::write(root.file(42), "original B").unwrap();
+        }
         "open" | "reopen" | "outside" => {
             if action != "reopen" {
                 std::fs::write(&file, text).unwrap();
@@ -69,6 +96,8 @@ fn commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
         get_opened_file,
         take_pending_opens,
         read_file,
+        read_dir,
+        rename_path,
         save_target,
         write_file,
         path_exists,
@@ -120,7 +149,7 @@ fn main() {
         .plugin(tauri_plugin_fs::init())
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("dialog")
-                .invoke_handler(tauri::generate_handler![save])
+                .invoke_handler(tauri::generate_handler![save, open])
                 .build(),
         )
         .invoke_handler(dispatch)

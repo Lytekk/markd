@@ -53,12 +53,39 @@ try {
     New-Item -ItemType Directory -Path 'capabilities' | Out-Null
     $acl = @{ identifier = 'test'; windows = @('main'); permissions = @(
         'core:default','core:event:default','core:window:allow-set-min-size',
-        'core:window:allow-set-size','dialog:allow-save'
+        'core:window:allow-set-size','dialog:allow-save','dialog:allow-open'
     ) }
     [IO.File]::WriteAllText((Join-Path $root 'capabilities\test.json'), ($acl | ConvertTo-Json), $utf8)
     & cargo.exe build --frozen --target-dir $BuildCache --bin markd-integrity-host -j 2
     if ($LASTEXITCODE) { throw "Test host build failed ($LASTEXITCODE)" }
 
+    # Create and inspect the metadata fixture independently of the app.
+    $document = Join-Path $fileRoot 'case40.md'
+    [IO.File]::WriteAllText($document, 'baseline', $utf8)
+    if ($WslTempDirectory) {
+        if ($document -notmatch '^\\\\(?:wsl\.localhost|wsl\$)\\([^\\]+)\\(.+)$') { throw 'Invalid WSL fixture' }
+        $distro = $Matches[1]
+        $linuxPath = '/' + $Matches[2].Replace('\','/')
+        $wsl = Join-Path ([Environment]::SystemDirectory) 'wsl.exe'
+        & $wsl --distribution $distro --cd / --exec /usr/bin/chmod 600 -- $linuxPath
+        if ($LASTEXITCODE) { throw 'Unable to set fixture mode' }
+        $special = Join-Path $fileRoot 'case45.md'
+        [IO.File]::WriteAllText($special, 'keep', $utf8)
+        $specialLinux = $linuxPath.Replace('/case40.md', '/case45.md')
+        & $wsl --distribution $distro --cd / --exec /usr/bin/chmod 1600 -- $specialLinux
+        if ($LASTEXITCODE) { throw 'Unable to set special-mode control' }
+    } else {
+        Set-Content -LiteralPath $document -Stream markdProbe -Encoding ASCII -Value 'attached' -NoNewline
+        [IO.File]::SetAttributes($document, [IO.FileAttributes]::Hidden)
+        # Restrict only this fresh test file. Its parent grants broader access.
+        $acl = Get-Acl -LiteralPath $document
+        $acl.SetAccessRuleProtection($true, $false)
+        $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $owner, [Security.AccessControl.FileSystemRights]::FullControl, 'Allow'))
+        Set-Acl -LiteralPath $document -AclObject $acl
+        $sddl = (Get-Acl -LiteralPath $document).Sddl
+    }
     $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $root 'profile'
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--disable-background-networking --disable-sync --no-first-run'
     $env:APPDATA = Join-Path $root 'roaming'
@@ -69,6 +96,22 @@ try {
     $exitCode = $LASTEXITCODE
     $output | Write-Output
     if ($exitCode -ne 0 -or !($output -match '^MARKD PASS ')) { throw "Windows integration failed ($exitCode)" }
+    if ([IO.File]::ReadAllText($document) -cne 'changed') { throw 'Unexpected metadata fixture bytes' }
+    if ($WslTempDirectory) {
+        $mode = & $wsl --distribution $distro --cd / --exec /usr/bin/stat -c '%a' -- $linuxPath
+        if ($LASTEXITCODE -or $mode -ne '600') { throw "Unexpected mode after save: $mode" }
+        $specialMode = & $wsl --distribution $distro --cd / --exec /usr/bin/stat -c '%a' -- $specialLinux
+        if ($LASTEXITCODE -or $specialMode -ne '1600' -or [IO.File]::ReadAllText($special) -cne 'keep') {
+            throw 'Changed a protected WSL fixture'
+        }
+        if (Get-ChildItem -LiteralPath $fileRoot -Recurse -Force -Filter '.tmp*') { throw 'Leaked draft sibling' }
+        Write-Output 'MARKD METADATA PASS WSL 0600, refused 1600, no leaked siblings'
+    } else {
+        if (!([IO.File]::GetAttributes($document) -band [IO.FileAttributes]::Hidden)) { throw 'Lost Hidden' }
+        if ((Get-Content -LiteralPath $document -Stream markdProbe -Raw -Force) -cne 'attached') { throw 'Lost stream' }
+        if ((Get-Acl -LiteralPath $document).Sddl -cne $sddl) { throw 'Discretionary access changed' }
+        Write-Output 'MARKD METADATA PASS Hidden + alternate stream + protected DACL'
+    }
 } finally {
     Pop-Location
     foreach ($name in $environment.Keys) { [Environment]::SetEnvironmentVariable($name, $environment[$name]) }

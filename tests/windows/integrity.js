@@ -98,6 +98,7 @@
       "\\[note]: keep\n\ntail",
       "- [x] done\n\ntail",
       "[link](https://example.com)\n\ntail",
+      '[inline](https://example.com "Inline title")\n\n[reference][ref]\n\n[ref]: https://example.org "Reference title"\n\n- [x] checked\n\ntail',
     ];
     for (const [id, text] of samples.entries()) {
       if (id) await open(id, text);
@@ -140,6 +141,60 @@
       await mode(false);
       expect(q("#write a")?.title, "hover", "new file title " + id);
     }
+
+    await open(40);
+    await mode(true);
+    expect(source().value, "baseline", "metadata fixture");
+    await input(source(), "changed");
+    await shortcut("s");
+    await saved(40, "changed");
+    await shortcut("w");
+    await open(40);
+    await mode(true);
+    expect(source().value, "changed", "metadata fixture reopened");
+
+    await call(41, "children");
+    await open(41);
+    await input(source(), "draft A");
+    await open(42);
+    await input(source(), "draft B");
+    q(".markd-sidebar-tab").click();
+    await wait(() => q('[title="Open Folder"]'), "folder button");
+    await click("Open Folder");
+    const folder = name => Array.from(document.querySelectorAll(".markd-file-item:not([title])"))
+      .find(el => el.textContent.endsWith(name));
+    await wait(() => folder("old-folder"), "folder tree");
+    folder("old-folder").dispatchEvent(new MouseEvent("contextmenu", {
+      bubbles: true, cancelable: true, button: 2, clientX: 60, clientY: 140,
+    }));
+    const rename = () => Array.from(document.querySelectorAll(".markd-context-item"))
+      .find(el => el.textContent.startsWith("Rename"));
+    await wait(rename, "rename menu");
+    rename().click();
+    await wait(() => q(".markd-modal input"), "rename prompt");
+    await input(q(".markd-modal input"), "moved-folder");
+    await button("Rename");
+    await wait(() => folder("moved-folder"), "native rename");
+    await call(41, "children");
+    expect(q(".markd-tab.active").title.includes("moved-folder"), true, "active child moved");
+    expect(document.querySelectorAll('.markd-tab.dirty[title*="moved-folder"]').length, 2, "two moved drafts");
+    expect(source().value, "draft B", "active draft retained");
+    await shortcut("s");
+    await wait(() => !dirty(), "save moved child");
+    expect(await read(44), "draft B", "active destination");
+    await shortcut("w", true);
+    await button("Save All");
+    await wait(() => !q(".markd-tab.dirty"), "save moved background child");
+    expect(await read(43), "draft A", "background destination");
+    expect(await read(41), "original A", "unchanged old path A");
+    expect(await read(42), "original B", "unchanged old path B");
+    for (const id of [41, 42]) {
+      await call(id + 2, "reopen");
+      await wait(() => active(id), "reopen moved child");
+      await mode(true);
+      expect(source().value, id === 41 ? "draft A" : "draft B", "reopened moved child");
+    }
+    expect(prompt(), "", "no stale deletion or change prompt");
 
     await open(10, "old contents");
     await mode(true);
@@ -285,8 +340,17 @@
 
     await open(18, samples[1]);
     await mode(false);
+    const start = performance.now();
     await append();
-    await wait(() => !dirty(), "autosave", 36000);
+    for (let i = 1; i <= 5; i++) {
+      await pause(Math.max(0, start + i * 5200 - performance.now()));
+      await call(18, "outside", samples[1]);
+      await call(18, "refocus");
+      expect(dirty(), true, "autosave did not run early");
+    }
+    await wait(() => !dirty(), "autosave despite unchanged events", 10000);
+    const autosaveMs = Math.round(performance.now() - start);
+    expect(autosaveMs >= 29950 && autosaveMs < 36000, true, "autosave deadline " + autosaveMs);
     await saved(18, samples[1] + "!");
 
     await open(19, "original");
@@ -330,9 +394,17 @@
       expect(await read(32), "newer", "UNC external change intact");
       expect(dirty(), true, "UNC draft protected");
       await button("OK");
+      await open(45);
+      await input(source(), "unsaved");
+      await shortcut("s");
+      await wait(() => prompt().includes("preserve WSL file permissions"), "unsupported mode");
+      expect(await read(45), "keep", "special mode bytes");
+      expect(dirty(), true, "unsupported mode retained draft");
+      expect(source().value, "unsaved", "special mode draft");
+      await button("OK");
     }
     expect(errors.join(" / "), "", "WebView exceptions");
-    return checks + " checks " + navigator.userAgent;
+    return checks + " checks, autosave " + autosaveMs + " ms, " + navigator.userAgent;
   }
 
   addEventListener("DOMContentLoaded", () => {
