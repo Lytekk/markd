@@ -22,19 +22,19 @@ Published publicly because it solves a real problem and a few people asked. If i
 - External file modification detection — prompts to reload when a file changes on disk
 - Recent files, folder-tree sidebar, outline panel with scroll-aware active heading highlight, and collapsible heading sections — the outline stays live in source mode too (parsed from the raw markdown, click to jump)
 - Create, rename, and delete files/folders from the file-tree right-click menu (delete moves to the OS recycle bin, so it's recoverable)
-- Reorder sections in Rich by dragging in Outline or focusing a heading there and pressing Alt+Up/Down
+- Move a Rich section and its subsections together by dragging to a sibling in Outline or pressing Alt+Up/Down. Focus follows the moved heading so you can press the shortcut again.
 - Find + replace (Ctrl+F / Ctrl+H) with regex, whole-word, and case-sensitive toggles — each tab remembers its last search, so reopening the panel picks up where you left off; works in source mode too, with in-text match highlighting, and the panel survives toggling between views
 - F3 / Shift+F3 to find next/previous without reopening the panel, Ctrl+F3 to find the selection or ASCII word at the caret in either view
 - Ctrl+R reloads the active tab, Ctrl+Shift+R reloads all tabs, and Ctrl+Shift+S opens Save As
 - Alt+1 / Alt+2 to switch between Recent and Outline
-- Hotkey hint ribbon — hold Ctrl to see toolbar shortcuts, hold Alt to see sidebar shortcuts
+- Hold Ctrl to show high-contrast shortcuts below toolbar icons. Hold Alt for sidebar shortcuts.
 - Autosave for the active named file after 30 seconds without edits
 - Unsaved work is guarded on every exit — closing the window, closing a tab, Close All, and reloading from disk all prompt before anything is discarded
 - Close All is recoverable: Ctrl+Shift+T walks back through the tabs it closed
 - Opening a file from Explorer/Finder shows that document first, then restores the rest of your session behind it
 - Exact logical line numbers in source mode (toggle via the source-mode status bar)
 - Window size and position remembered across restarts
-- Auto-update — checks GitHub Releases on startup (Ed25519-signed); choose **Install Now**, **Remind Me Later**, or **Skip This Version** (skip is per-version; a newer release prompts again)
+- Markd checks GitHub Releases for signed updates on startup. Choose **Install Now**, **Remind Me Later**, or **Skip This Version**. If an edit or a pending save postpones installation, save your work and choose **Help → Check for Updates**.
 - Two themes (Day, Night) — extendable via CSS custom properties. Startup always paints dark first so launching never flashes white; a Day-theme window cross-fades to light once the app is up
 - Syntax highlighting for fenced code blocks (via [lowlight](https://github.com/wooorm/lowlight)), each with a hover copy button + language badge
 - Mermaid diagrams — fenced ` ```mermaid ` blocks render as live SVG diagrams below the source (lazy-loaded; bad syntax shows an inline error, never a crash)
@@ -89,9 +89,11 @@ Open **Help → Keyboard Shortcuts** or press **Ctrl+Shift+P** and search for **
 | Ctrl+K | Add a link or edit a Rich link |
 | Alt+1 | Show Recent |
 | Alt+2 | Show Outline |
-| Alt+Up/Down | Move a section with its Outline heading focused in Rich |
+| Alt+Up/Down | Move the focused Rich Outline section past a sibling |
 | Hold Ctrl | Show toolbar shortcut hints |
 | Hold Alt | Show sidebar shortcut hints |
+
+Press Escape in Find or Replace to resume typing in the editor. Dismissing the command palette, tab switcher or snippet picker returns focus to the control you were using.
 
 ## Known Issues
 
