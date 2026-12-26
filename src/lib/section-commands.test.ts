@@ -4,7 +4,7 @@ import StarterKit from "@tiptap/starter-kit";
 import { Markdown } from "tiptap-markdown";
 import { getExtensions } from "./editor-extensions";
 import { attachRenderedState, createEditHistory, recordRenderedEdit, travelEditHistory } from "./edit-history";
-import { extractHeadings, getSectionEnd, SECTION_MOVE_META, SectionCommands, type HeadingEntry, type SectionMove } from "./section-commands";
+import { extractHeadings, getSectionEnd, SectionCommands, type HeadingEntry } from "./section-commands";
 import { createTestDoc } from "@/test/editor-helpers";
 
 describe("getSectionEnd", () => {
@@ -114,33 +114,26 @@ describe("moveSection", () => {
     [3, 1, 6, 9],
     [1, 5, 6, 11],
     [5, 1, 9, 11],
-  ])("describes the block swap for row %i to row %i", (from, to, split, end) => {
+  ])("rotates only the expected blocks for row %i to row %i", (from, to, split, end) => {
     open(prefix + a + b + c + suffix);
     const before = editor.getJSON().content!;
-    let move: SectionMove | undefined;
-    editor.once("update", ({ transaction }) => { move = transaction.getMeta(SECTION_MOVE_META); });
     expect(editor.commands.moveSection(from, to)).toBe(true);
-    expect(move).toEqual({ start: 2, split, end });
     expect(editor.getJSON().content).toEqual([
       ...before.slice(0, 2), ...before.slice(split, end), ...before.slice(2, split), ...before.slice(end),
     ]);
   });
 
-  it("omits block swap metadata when earlier steps changed the document", () => {
+  it("retains edits earlier in the chain and undoes them together with the move", () => {
     open(prefix + a + b);
-    const update = vi.fn();
-    editor.once("update", ({ transaction }) => update(transaction.getMeta(SECTION_MOVE_META)));
     expect(editor.chain().insertContentAt(1, "new ").moveSection(1, 3).run()).toBe(true);
     expect(editor.getHTML()).toBe(prefix.replace("intro", "new intro") + b + a);
-    expect(update).toHaveBeenCalledWith(undefined);
+    expect(editor.commands.undo()).toBe(true);
+    expect(editor.getHTML()).toBe(prefix + a + b);
   });
 
   it("uses the current chained document and its coordinates", () => {
     open(prefix + a + b + c);
-    const update = vi.fn();
-    editor.once("update", ({ transaction }) => update(transaction.getMeta(SECTION_MOVE_META)));
     expect(editor.chain().moveSection(1, 3).moveSection(3, 5).run()).toBe(true);
-    expect(update).toHaveBeenCalledWith(undefined);
     expect(editor.getHTML()).toBe(prefix + b + c + a);
     editor.commands.undo();
     expect(editor.getHTML()).toBe(prefix + a + b + c);
@@ -181,13 +174,34 @@ describe("moveSection", () => {
     expect(editor.state.doc).toBe(original);
   });
 
-  it("records one shared history entry with the reordered Markdown and restores both orders", () => {
-    const alpha = "# Alpha\n\nbody Alpha\n\n## child A\n\nbody child A";
-    const bravo = "# Bravo\n\nbody Bravo";
-    const original = alpha + "\n\n" + bravo;
-    const history = createEditHistory(original);
+  it("rejects a missing snapshot or one from another tab with equal rendered content", () => {
+    const original = "# A\n* [X] first\n\n# B";
+    const stale = createEditHistory(original).current;
+    const getSnapshot = vi.fn((): typeof stale | null => stale).mockReturnValueOnce(null);
     editor = new Editor({
-      extensions: [...getExtensions({ getFileDir: () => "", editingBridge: {
+      extensions: [...getExtensions({ getFileDir: () => "", getSnapshot }), Markdown],
+      content: original,
+    });
+    attachRenderedState(stale, editor.state);
+    editor.commands.setContent(original.replace("* [X]", "- [x]"), false);
+    const before = editor.state.doc;
+    expect(before.eq(stale.rendered!.doc)).toBe(true);
+    const update = vi.fn();
+    editor.on("update", update);
+    expect(editor.commands.moveSection(0, 1)).toBe(false);
+    expect(editor.commands.moveSection(0, 1)).toBe(false);
+    expect(editor.state.doc).toBe(before);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("records one shared history entry with the reordered Markdown and restores both orders", () => {
+    const alpha = "Alpha\n=====\nbody Alpha\n\n## child A\n\nbody child A";
+    const bravo = "# Bravo\n* [X] body Bravo";
+    const original = alpha + "\n" + bravo;
+    const history = createEditHistory(original);
+    const getSnapshot = vi.fn(() => history.current);
+    editor = new Editor({
+      extensions: [...getExtensions({ getFileDir: () => "", getSnapshot, editingBridge: {
         isSource: () => false,
         travel(redo, { tr, dispatch }) {
           if (!dispatch) return true;
@@ -203,16 +217,19 @@ describe("moveSection", () => {
     attachRenderedState(history.current, editor.state);
     editor.on("update", ({ transaction }) => {
       if (transaction.getMeta("sharedHistoryRestore")) return;
-      expect(transaction.getMeta(SECTION_MOVE_META)).toEqual({ start: 0, split: 4, end: 6 });
       recordRenderedEdit(history, editor, "", transaction);
     });
+    expect(editor.can().moveSection(0, 2)).toBe(true);
+    expect(getSnapshot).not.toHaveBeenCalled();
     expect(editor.commands.moveSection(0, 2)).toBe(true);
+    expect(getSnapshot).toHaveBeenCalledTimes(1);
     expect(history.past).toHaveLength(1);
     expect(history.current.text).toBe(bravo + "\n\n" + alpha);
     expect(editor.commands.undo()).toBe(true);
     expect(history.current.text).toBe(original);
     expect(extractHeadings(editor).map(h => h.text)).toEqual(["Alpha", "child A", "Bravo"]);
     expect(editor.commands.redo()).toBe(true);
+    expect(history.current.text).toBe(bravo + "\n\n" + alpha);
     expect(extractHeadings(editor).map(h => h.text)).toEqual(["Bravo", "Alpha", "child A"]);
   });
 });

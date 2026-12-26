@@ -19,7 +19,7 @@ let original: string;
 beforeEach(() => {
   editor = new Editor({
     extensions: [
-      ...getExtensions({ getFileDir: () => "" }),
+      ...getExtensions({ getFileDir: () => "", getSnapshot: () => history.current }),
       Markdown.configure({ html: true, tightLists: true, bulletListMarker: "-" }),
     ],
   });
@@ -54,7 +54,108 @@ function replaceAll(replacement: string) {
   editor.chain().setSearchTerm("cat").replaceAllMatches(replacement).clearDecorations().run();
 }
 
+function moveSection(from: number, to: number) {
+  editor.once("update", ({ transaction }) => recordRenderedEdit(history, editor, splitFrontmatter(original).frontmatter, transaction));
+  expect(editor.commands.moveSection(from, to)).toBe(true);
+}
+
 describe("source-backed rendered history", () => {
+  describe.each(["up", "down"])("moving %s through Source, save and reopen", direction => {
+    it.each([
+      ["Setext after a paragraph", 1, "# Root\nA\n---\nfoo\n## B\nbar", "# Root\n## B\nbar\n\nA\n---\nfoo"],
+      ["HTML before a heading", 0, "# A\nbody\n# B\n<div>keep</div>", "# B\n<div>keep</div>\n\n# A\nbody"],
+      ["Setext at the leading edge", 1, "# Root\nintro\n## A\n\nB\n---\nbar", "# Root\nintro\n\nB\n---\nbar\n\n## A"],
+      ["HTML at the trailing edge", 1, "# Root\n## A\n<div>a</div>\n\n## B\nbar\n## C", "# Root\n## B\nbar\n\n## A\n<div>a</div>\n\n## C"],
+    ])("separates %s", (_label, first, input, expected) => {
+      load(input);
+      if (direction === "up") moveSection(first + 1, first);
+      else moveSection(first, first + 1);
+      const target = editor.state.doc;
+      recordRenderedEdit(history, editor, "");
+      sourceSelectionForSnapshot(editor, history.current);
+      expect(history.past).toHaveLength(1);
+      const source = textareaText(history.current.text);
+      const disk = resolveSaveContent(true, original, () => source);
+      editor.commands.setContent(splitFrontmatter(disk).body, false);
+      expect(editor.state.doc.toJSON(), disk).toEqual(target.toJSON());
+      expect(disk).toBe(expected);
+      expect(travelEditHistory(history, false)?.text).toBe(input);
+      expect(travelEditHistory(history, true)?.text).toBe(expected);
+    });
+  });
+
+  it.each([1, 2])("retains the task spelling and reference across a Setext move from row %i", from => {
+    const a = "A\n---\n[link][ref]";
+    const b = "## B\n* [X] todo";
+    const tail = '\n\n[ref]: https://example.org "title"\n';
+    load("# Root\n\n" + a + "\n" + b + tail);
+    moveSection(from, 3 - from);
+    check("# Root\n\n" + b + "\n\n" + a + tail);
+  });
+
+  it.each([1, 2])("keeps CRLF, metadata and reference syntax when moving row %i", from => {
+    const prefix = "\uFEFF---\r\ntitle: test\r\n---\r\n# Root\r\n";
+    const a = 'A\r\n---\r\n* [X] [cat](/url "hover")';
+    const b = "## B\r\n[dog][id]";
+    const tail = '\r\n\r\n[id]: /dog "title"\r\n[unused]: /keep\r\n';
+    load(prefix + a + "\r\n" + b + tail);
+    moveSection(from, 3 - from);
+    check(prefix + b + "\r\n\r\n" + a + tail);
+  });
+
+  it.each(["\r\n", "\r"])("preserves complete %j separators in an unnormalized snapshot", eol => {
+    original = "# Root\nA\n---\nfoo\n## B\nbar".replace(/\n/g, eol);
+    history = createEditHistory(original);
+    editor.commands.setContent(original, false);
+    attachRenderedState(history.current, editor.state);
+    moveSection(2, 1);
+    expect(history.current.text).toBe("# Root\n## B\nbar\n\nA\n---\nfoo".replace(/\n/g, eol));
+    expect(parseSavedDoc(editor, saved())?.eq(editor.state.doc)).toBe(true);
+  });
+
+  it("separates a definition in the old gap from its new preceding paragraph", () => {
+    const definition = '[id]: /dest "hover"\n[unused]: /other';
+    load("# A\n" + definition + "\n# B\n[link][id]");
+    moveSection(1, 0);
+    check("# B\n[link][id]\n\n" + definition + "\n# A");
+  });
+
+  it("keeps a moved fence's info, code blank line and the other section's spelling", () => {
+    const a = "# A\n* [X] first";
+    const b = "# B\n~~~~md extra\nlast\n\n";
+    load(a + "\n" + b);
+    moveSection(1, 0);
+    check(b + "~~~~\n" + a + "\n");
+  });
+
+  it.each([
+    ["unclosed HTML", "# A\nfirst\n# B\n<!-- unfinished"],
+    ["a change of reference target", "# A\n\n[id]: /one\n\n[a][id]\n\n# B\n\n[id]: /two\n\n[b][id]"],
+  ])("refuses a move with %s without changing the document or history", (_case, input) => {
+    load(input);
+    const before = editor.state.doc;
+    editor.on("update", ({ transaction }) => recordRenderedEdit(history, editor, "", transaction));
+    expect(editor.can().moveSection(1, 0)).toBe(true);
+    expect(editor.commands.moveSection(1, 0)).toBe(false);
+    expect(editor.state.doc).toBe(before);
+    expect(history.past).toHaveLength(0);
+    check(original);
+  });
+
+  it("projects edits on both sides of chained moves in one history entry", () => {
+    const a = "# A\n* [X] first";
+    const b = "# B\n[cat][id]";
+    const c = "# C\nlast";
+    const tail = '\n\n[id]: /cat "title"';
+    load([a, b, c].join("\n\n") + tail);
+    editor.once("update", ({ transaction }) => recordRenderedEdit(history, editor, "", transaction));
+    expect(editor.chain().insertContentAt(2, "!").moveSection(0, 1).moveSection(1, 2)
+      .insertContentAt(2, "?").run()).toBe(true);
+    check([b.replace("B", "B?"), c, a.replace("A", "A!")].join("\n\n") + tail);
+    expect(history.past).toHaveLength(1);
+    expect(travelEditHistory(history, false)?.text).toBe(original);
+  });
+
   it.each([0, 2])("keeps the original Markdown in both sibling subtrees when moving row %i", from => {
     const a = '# Alpha\n\n[cat](https://example.com "hover")\n\n## child\n\n* [X] keep';
     const b = '# Bravo\n\n[cat][id]\n\n## sub\n\n![alt][pic]';

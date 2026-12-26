@@ -5,7 +5,6 @@ import { splitFrontmatter } from "./frontmatter";
 import { keepDefinitions, parseSource, type Definition } from "./markdown-references";
 import { escapeRegex, type Replacement } from "./text-search";
 import { lineStartOffsets } from "./textarea-metrics";
-import type { SectionMove } from "./section-commands";
 
 /** One immutable source/document pair, shared by a run of rendered edits. */
 export interface SourceBase {
@@ -22,14 +21,16 @@ interface Span { start: number; end: number }
  */
 export function sourceBlocks(editor: Editor, text: string, definitions?: Definition[]): Span[] {
   const { frontmatter, body } = splitFrontmatter(text);
-  const lines = lineStartOffsets(body);
+  const lines = body.includes("\r")
+    ? [0, ...Array.from(body.matchAll(/\r\n?|\n/g), m => m.index! + m[0].length)]
+    : lineStartOffsets(body);
   const tokens = parseSource(editor.storage.markdown.parser.md, body, definitions);
   const spans: Span[] = [];
   for (const token of tokens) {
     if (token.level !== 0 || token.nesting === -1 || !token.map) continue;
     const start = lines[token.map[0]] ?? body.length;
     let end = lines[token.map[1]] ?? body.length;
-    while (end > start && body[end - 1] === "\n") end--;
+    while (end > start && (body[end - 1] === "\n" || body[end - 1] === "\r")) end--;
     spans.push({ start: frontmatter.length + start, end: frontmatter.length + end });
   }
   return spans;
@@ -38,6 +39,9 @@ export function sourceBlocks(editor: Editor, text: string, definitions?: Definit
 function serialize(editor: Editor, doc: PMNode): string {
   return editor.storage.markdown.serializer.serialize(doc);
 }
+
+/** Top-level block ranges [start, split) and [split, end) trade places. */
+interface SectionMove { start: number; split: number; end: number }
 
 // Outline rotates two adjacent ranges of whole blocks. A monotone diff sees
 // one of them as a deletion plus an insertion and would serialize it afresh,
@@ -48,7 +52,7 @@ export function movedSectionSource(
   const { doc: before, text } = base;
   if (before.childCount !== after.childCount || start < 0 || start >= split ||
       split >= end || end > before.childCount) return null;
-  // If a chained command also changed the document, use the regular diff.
+  // The projection is valid only for a pure rotation of these nodes.
   for (let i = 0; i < before.childCount; i++) {
     const target = i < start || i >= end ? i : i < split ? i + end - split : i - (split - start);
     if (before.child(i) !== after.child(target)) return null;
@@ -61,9 +65,45 @@ export function movedSectionSource(
   const d = spans[end - 1]!.end;
   // Leave the gap between sections (which can contain definitions) in
   // place, and move the internal whitespace with its subtree.
-  const result = text.slice(0, a) + text.slice(c, d) + text.slice(b, c) + text.slice(a, b) + text.slice(d);
-  // An unterminated fence at EOF could now swallow the following section.
-  return parseSavedDoc(editor, splitFrontmatter(result).body)?.eq(after) ? result : null;
+  const prefix = text.slice(0, a);
+  const right = text.slice(c, d);
+  const gap = text.slice(b, c);
+  const left = text.slice(a, b);
+  let suffix = text.slice(d);
+  const result = prefix + right + gap + left + suffix;
+  const header = splitFrontmatter(text).frontmatter;
+  const accepts = (candidate: string) => {
+    const { frontmatter, body } = splitFrontmatter(candidate);
+    return header === frontmatter && parseSavedDoc(editor, body)?.eq(after);
+  };
+  if (accepts(result)) return result;
+
+  // A Setext underline can claim the preceding paragraph, and a raw HTML
+  // block can swallow the next heading. Ask the configured parser which
+  // block ends disappeared at the three new joins. Insert before any
+  // definitions in a gap so they, too, stay separate from the previous block.
+  const ends = new Set(sourceBlocks(editor, result).map(span => span.end));
+  const leading = start ? spans[start - 1]!.end : 0;
+  const middle = a + right.length;
+  const extra = (at: number) => {
+    if (!at || ends.has(at)) return "";
+    return /^(\r\n?|\n)/.exec(result.slice(at))?.[0] ?? "";
+  };
+  let boundary = extra(middle);
+  // At EOF a closing fence is optional. Supply just the missing delimiter
+  // when moving it inside the document, keeping the opener and info intact.
+  if (boundary && end === before.childCount && before.lastChild?.type.name === "codeBlock") {
+    const fence = /^ {0,3}(`{3,}|~{3,})/.exec(text.slice(spans[end - 1]!.start, d))?.[1];
+    if (fence && !suffix.trim()) {
+      // Blank lines at EOF belong to the code. Keep them inside the fence
+      // and preserve the file's final line-ending convention separately.
+      boundary = (suffix || boundary) + fence;
+      suffix = /(?:\r\n?|\n)$/.exec(suffix)?.[0] ?? "";
+    }
+  }
+  const repaired = prefix.slice(0, leading) + extra(leading) + prefix.slice(leading) +
+    right + boundary + gap + left + extra(d) + suffix;
+  return repaired !== result && accepts(repaired) ? repaired : null;
 }
 
 // A change to a text leaf can be smaller than the difference between two

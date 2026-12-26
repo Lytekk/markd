@@ -1,4 +1,5 @@
 import { SharedEditing, type EditingBridge } from "@/lib/shared-editing";
+import type { EditSnapshot } from "@/lib/edit-history";
 import StarterKit from "@tiptap/starter-kit";
 import { Extension } from "@tiptap/core";
 import { MarkdownCodeBlock } from "@/lib/code-block-markdown";
@@ -73,6 +74,7 @@ const StrikeShortcut = Extension.create({
 
 export interface ExtensionOptions {
   getFileDir: () => string;
+  getSnapshot?: () => EditSnapshot | null;
   editingBridge?: EditingBridge;
 }
 
@@ -136,7 +138,7 @@ export function getExtensions(opts: ExtensionOptions) {
     }),
     SearchAndReplace,
     ImagePasteDrop,
-    SectionCommands,
+    SectionCommands.configure({ getSnapshot: opts.getSnapshot }),
     StrikeShortcut,
     CodeBlockEnhance,
     ExternalLinkOpen,

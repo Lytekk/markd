@@ -365,6 +365,32 @@ describe("application shortcuts with editor focus", () => {
     expect(source()).toHaveFocus();
   });
 
+  it("saves the Setext sibling move under its own tab and reopens with the same heading and body structure", async () => {
+    await start("# Root\nA\n---\nfoo\n## B\nbar");
+    disk.set(B, "# Other\n\nuntouched");
+    await open(B);
+    await key("Tab");
+    await waitFor(() => expect(active().title).toBe(A));
+    await key("/");
+    const rows = () => Array.from(document.querySelectorAll<HTMLElement>(".markd-outline-item"));
+    await waitFor(() => expect(rows()).toHaveLength(3));
+    await act(async () => {
+      rows()[2]!.focus();
+      fireEvent.keyDown(document.activeElement!, { altKey: true, key: "ArrowUp" });
+    });
+    expect(rows()[1]).toHaveFocus();
+    const target = editor().getJSON();
+    expect(editor().view.dom.querySelectorAll("h2")[1]?.textContent).toBe("A");
+    await key("s");
+    await waitFor(() => expect(active()).not.toHaveClass("dirty"));
+    expect(disk.get(A)).toContain("bar\n\nA\n---");
+    await key("w");
+    await open(A);
+    expect(editor().getJSON()).toEqual(target);
+    expect(disk.get(B)).toBe("# Other\n\nuntouched");
+    expect(writes.map(w => w.path)).toEqual([A]);
+  });
+
   it("keeps the palette focused when it opens before the mode switch frame", async () => {
     await start("alpha");
     const frames: FrameRequestCallback[] = [];

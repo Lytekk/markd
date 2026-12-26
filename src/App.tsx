@@ -279,10 +279,14 @@ export function App() {
 
   const editor = useEditor({
     extensions: [
-      ...getExtensions({ getFileDir: () => fileDirRef.current, editingBridge: {
-        travel: (redo, props) => historyTravelRef.current(redo, props),
-        isSource: () => sourceModeRef.current,
-      } }),
+      ...getExtensions({
+        getFileDir: () => fileDirRef.current,
+        getSnapshot: () => sourceModeRef.current ? null : editHistoryRef.current.current,
+        editingBridge: {
+          travel: (redo, props) => historyTravelRef.current(redo, props),
+          isSource: () => sourceModeRef.current,
+        },
+      }),
       Markdown.configure({
         html: true,
         tightLists: true,

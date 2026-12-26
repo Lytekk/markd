@@ -1,15 +1,10 @@
 import { Extension, type Editor } from "@tiptap/core";
 import type { Node } from "@tiptap/pm/model";
+import { Transform } from "@tiptap/pm/transform";
+import type { EditSnapshot } from "./edit-history";
+import { movedSectionSource, preserveSource, type SourceBase } from "./source-preservation";
 
-export const SECTION_MOVE_META = "markdSectionMove";
-
-/** Top-level block indices in the pre-move document. The two adjacent
- * ranges [start, split) and [split, end) trade places. */
-export interface SectionMove {
-  start: number;
-  split: number;
-  end: number;
-}
+export const SECTION_SOURCE_META = "markdSectionSource";
 
 export interface HeadingEntry {
   id: string;
@@ -77,14 +72,16 @@ declare module "@tiptap/core" {
   }
 }
 
-export const SectionCommands = Extension.create({
+export const SectionCommands = Extension.create<{
+  getSnapshot?: () => Pick<EditSnapshot, "text" | "rendered"> | null | undefined;
+}>({
   name: "sectionCommands",
 
   addCommands() {
     return {
       moveSection:
         (fromIndex: number, toIndex: number) =>
-        ({ tr, dispatch }) => {
+        ({ editor, tr, dispatch }) => {
           if (fromIndex === toIndex) return false;
 
           // Outline indices exclude blank headings, but those headings still
@@ -107,26 +104,33 @@ export const SectionCommands = Extension.create({
           // A heading inside a quote/list can be shown for navigation. Never
           // splice an open slice or insert document blocks inside its container.
           if ([from.pos, fromEnd, to.pos, targetEnd].some(pos => tr.doc.resolve(pos).depth !== 0)) return false;
+          // Dragover asks only about structure. Read the active tab and parse
+          // its Markdown once the user actually requests a move.
           if (!dispatch) return true;
 
           const down = fromIndex < toIndex;
-          if (tr.steps.length === 0) {
-            const start = tr.doc.resolve(first).index(0);
-            const split = tr.doc.resolve(down ? fromEnd : from.pos).index(0);
-            const end = tr.doc.resolve(down ? targetEnd : fromEnd).index(0);
-            tr.setMeta(SECTION_MOVE_META, { start, split, end } satisfies SectionMove);
-          } else if (tr.getMeta(SECTION_MOVE_META)) {
-            // A second move in a chain is no longer a single range swap.
-            tr.setMeta(SECTION_MOVE_META, undefined);
-          }
-
+          // TipTap can dispatch even when a command returns false. Prepare
+          // the actual steps separately until the Markdown is safe to use.
           const section = tr.doc.slice(from.pos, fromEnd);
           const destination = down ? targetEnd : to.pos;
-          // Positions are already relative to tr.doc, including any earlier
-          // commands in the chain. Map only through this deletion.
-          const beforeDelete = tr.steps.length;
-          tr.delete(from.pos, fromEnd);
-          tr.insert(tr.mapping.slice(beforeDelete).map(destination), section.content);
+          const swap = new Transform(tr.doc).delete(from.pos, fromEnd);
+          swap.insert(swap.mapping.map(destination), section.content);
+          let text: string | null = null;
+          if (this.options.getSnapshot) {
+            const snapshot = this.options.getSnapshot();
+            if (snapshot?.rendered?.doc !== tr.before || !editor.storage.markdown) return false;
+            // A chain can already contain another move or a text edit.
+            const base: SourceBase = tr.getMeta(SECTION_SOURCE_META) ?? { doc: tr.before, text: snapshot.text };
+            const source = base.doc === tr.doc ? base : { doc: tr.doc, text: preserveSource(editor, base, tr.doc) };
+            text = movedSectionSource(editor, source, swap.doc, {
+              start: tr.doc.resolve(first).index(0),
+              split: tr.doc.resolve(down ? fromEnd : from.pos).index(0),
+              end: tr.doc.resolve(down ? targetEnd : fromEnd).index(0),
+            });
+            if (text === null) return false;
+          }
+          for (const step of swap.steps) tr.step(step);
+          if (text !== null) tr.setMeta(SECTION_SOURCE_META, { doc: tr.doc, text } satisfies SourceBase);
           return true;
         },
     };

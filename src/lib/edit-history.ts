@@ -2,8 +2,8 @@ import type { Editor } from "@tiptap/core";
 import type { EditorState, Transaction } from "@tiptap/pm/state";
 import { textareaText } from "./source-truth";
 import { joinFrontmatter } from "./frontmatter";
-import { movedSectionSource, preserveSource, type SourceBase } from "./source-preservation";
-import { SECTION_MOVE_META, type SectionMove } from "./section-commands";
+import { preserveSource, type SourceBase } from "./source-preservation";
+import { SECTION_SOURCE_META } from "./section-commands";
 import { REPLACE_ALL_META, type Replacement } from "./text-search";
 
 /** One session-only history per tab, shared by both editing surfaces. Rendered
@@ -76,23 +76,18 @@ export function recordSourceEdit(history: EditHistory, text: string, start = tex
 }
 export function recordRenderedEdit(history: EditHistory, editor: Editor, frontmatter: string, transaction?: Transaction): void {
   const state = editor.state;
-  const move: SectionMove | undefined = transaction?.getMeta(SECTION_MOVE_META);
-  if (move && history.current.rendered) {
-    const text = movedSectionSource(editor, {
-      text: history.current.text, doc: history.current.rendered.doc,
-    }, state.doc, move);
-    if (text !== null) {
-      // Even identical rendered sections can use different source spellings.
-      // Make the reordered text the anchor for the next unrelated Rich edit.
-      const sourceBase = { text, doc: state.doc };
-      record(history, { text, rendered: state, origin: "rendered", start: 0, end: 0, sourceBase, projection: sourceBase });
-      return;
-    }
+  const moved: SourceBase | undefined = transaction?.getMeta(SECTION_SOURCE_META);
+  if (moved?.doc === state.doc) {
+    // Even equal rendered sections can use different source spellings.
+    // Use the verified Markdown for both save and the next Rich edit.
+    record(history, { text: moved.text, rendered: state, origin: "rendered", start: 0, end: 0, sourceBase: moved, projection: moved });
+    return;
   }
   if (history.current.rendered?.doc.eq(state.doc)) return;
   const doc = state.doc;
   const prior = history.current.rendered?.doc ?? transaction?.before;
-  const sourceBase = history.current.sourceBase ??
+  // Later steps in the same chain edit the verified move, not the old order.
+  const sourceBase = moved ?? history.current.sourceBase ??
     (prior ? { text: history.current.text, doc: prior } : undefined);
   const step = transaction?.steps.length === 1 ? transaction.steps[0]!.toJSON() : null;
   const replacement: Replacement | undefined = transaction?.getMeta(REPLACE_ALL_META);
@@ -104,7 +99,7 @@ export function recordRenderedEdit(history: EditHistory, editor: Editor, frontma
   if (prior && previous.origin === "rendered" && (!inline || previous.finishRun) && !previous.projection) {
     void previous.text;
   }
-  const basis = previous.projection ?? previous.basis ?? sourceBase;
+  const basis = moved ?? previous.projection ?? previous.basis ?? sourceBase;
   const inserted = step?.slice?.content?.reduce((n: number, node: { text?: string }) => n + (node.text?.length ?? 0), 0) ?? 0;
   const typing = inline && !transaction?.getMeta("uiEvent") && !transaction?.getMeta("paste") && state.selection.empty &&
     history.current.rendered?.selection.empty && ((inserted === 1 && step.from === step.to) || (inserted === 0 && step.to - step.from === 1));
