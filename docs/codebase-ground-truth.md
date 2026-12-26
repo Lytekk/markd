@@ -173,8 +173,11 @@ by TipTap and `sourceShortcut`. The formatting tests exercise both with
 the listed chords. For new shortcuts, check for a second action in the
 focused editor before the event reaches the window.
 
-The command palette, tab switcher and snippet picker return focus to their
-invoker before running a selection. Closing Find or Replace returns focus to
+The command palette, tab switcher and snippet picker keep Tab on the input
+and return focus to their invoker before running a selection. Both snippet
+launch paths capture the active tab, history snapshot and Source selection.
+Opening another file invalidates that target. Deferred scroll and selection
+callbacks must leave a newly focused field alone. Closing Find or Replace returns focus to
 the current editing surface. A history restore settles both the file and tab
 dirty flags synchronously, including restores that change only raw Markdown.
 Ordinary Rich typing still uses a delayed comparison.
@@ -184,7 +187,9 @@ identify document locations, so the keyboard target follows the moved row
 through the reorder. Collapsed descendants count toward the move. Source
 mode remains navigation-only. For a whole-block swap, Markd moves the
 original Markdown ranges and checks that they parse to the expected document.
-Ambiguous block mappings use the normal source projection.
+Markd tries a block separator at a changed join if a Setext heading or HTML
+block would absorb adjacent text. If the resulting Markdown cannot reproduce
+the intended document, the command leaves the editor and history unchanged.
 
 Windows update installation can exit without a window close event. Markd
 checks for unsaved tabs and pending file operations before downloading and

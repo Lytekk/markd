@@ -95,6 +95,8 @@ Open **Help → Keyboard Shortcuts** or press **Ctrl+Shift+P** and search for **
 
 Press Escape in Find or Replace to resume typing in the editor. Dismissing the command palette, tab switcher or snippet picker returns focus to the control you were using.
 
+In Rich mode, Tab to a heading in Outline and press Alt+Up or Alt+Down to move it with its subsections. Repeat the shortcut to keep moving the same heading. Markd leaves the section in place if moving it would change its parent or the document would reopen with a different structure.
+
 ## Known Issues
 
 - The Rich block menu can stay closed when you type a slash. Use the toolbar or the formatting shortcuts in Help.

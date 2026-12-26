@@ -568,6 +568,38 @@
     await mode(true);
     expect(source().value, moved, "reopened subtree, link and definition");
 
+    // An unchecked splice makes "bar" part of the following Setext heading.
+    await open(63, "# Root\r\nA\r\n---\r\nfoo\r\n## B\r\nbar");
+    await mode(false);
+    await wait(() => rows().length === 3, "Setext Outline");
+    await press(rows()[2], "ArrowUp", { altKey: true });
+    expect(document.activeElement === rows()[1], true, "focus moved with B");
+    const reordered = JSON.stringify(q("#write").editor.getJSON());
+    await shortcut("s");
+    await saved(63, "# Root\r\n## B\r\nbar\r\n\r\nA\r\n---\r\nfoo");
+    await shortcut("w");
+    await open(63);
+    expect(JSON.stringify(q("#write").editor.getJSON()), reordered, "Setext and paragraph after reopen");
+
+    await mode(true);
+    await open(64, "alpha");
+    source().setSelectionRange(0, 5);
+    await shortcut(" ");
+    await press(q(".markd-command-input"), "Escape");
+    await open(65, "BRAVO tail");
+    source().setSelectionRange(10, 10);
+    await shortcut("p", true);
+    await input(q(".markd-command-input"), "insert snippet");
+    await press(q(".markd-command-input"), "Enter");
+    await input(q(".markd-command-input"), "h1");
+    await press(q(".markd-command-input"), "Enter");
+    await shortcut("s");
+    await saved(65, "BRAVO tail# ");
+    expect(await read(64), "alpha", "canceled snippet did not edit original file");
+    await shortcut("w");
+    await open(65);
+    expect(source().value, "BRAVO tail# ", "snippet used the new tab's caret");
+
     for (const inSource of [false, true]) {
       const id = inSource ? 62 : 61;
       await open(id, "cat");
