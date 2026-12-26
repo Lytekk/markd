@@ -150,6 +150,23 @@
       if (id) await open(id, text);
       await mode(true);
       expect(source().value, text.replaceAll("\r\n", "\n"), "initial " + id);
+      if (id === 0) {
+        const input = source();
+        input.focus();
+        input.setSelectionRange(1, 5);
+        const selected = getComputedStyle(input, "::selection");
+        expect(input.value.slice(input.selectionStart, input.selectionEnd), "link", "Source selection");
+        expect(selected.color.startsWith("rgb("), true, "opaque selected Source text");
+        // The system highlight can be translucent in forced-colors mode.
+        // There is no syntax layer to cover in that case.
+        if (matchMedia("(forced-colors: active)").matches) {
+          expect(getComputedStyle(q(".markd-source-backdrop")).visibility, "hidden", "system selection");
+        } else {
+          expect(selected.backgroundColor.startsWith("rgb("), true, "opaque selection over syntax");
+        }
+        expect(selected.color === selected.backgroundColor, false, "visible Source selection");
+        input.setSelectionRange(0, 0);
+      }
       await mode(false);
       await append();
       await mode(true);
