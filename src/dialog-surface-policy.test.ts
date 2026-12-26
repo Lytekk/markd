@@ -268,7 +268,7 @@ describe("user-facing dialog surface policy", () => {
     const end = app.indexOf("const handleCloseFindReplace", start);
     const fileActions = app.slice(start, end);
     expect(fileActions).toContain("fileStateRef.current.getCurrentState()");
-    expect(fileActions).toContain("ft.getActiveTabId()");
+    expect(fileActions).toMatch(/await renamePath[\s\S]*?fs\.getCurrentState\(\)[\s\S]*?ft\.applyRename\(/);
     expect(fileActions).toContain("fileTabsRef.current.getTabsSnapshot()");
     expect(fileActions).not.toMatch(/\bfileState\.(?:filePath|updateActiveFilePath|detachActiveFile)\b/);
     expect(fileActions).not.toMatch(/\bfileTabs\.(?:activeTabId|tabs|updateTabPath)\b/);

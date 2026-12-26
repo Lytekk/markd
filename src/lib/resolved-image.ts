@@ -1,4 +1,5 @@
 import Image, { type ImageOptions } from "@tiptap/extension-image";
+import type { Editor } from "@tiptap/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
 
 export interface ResolvedImageOptions extends ImageOptions {
@@ -28,6 +29,20 @@ export const ResolvedImage = Image.extend<ResolvedImageOptions>({
     return ["img", { ...HTMLAttributes, src: resolved }];
   },
 });
+
+// A directory move does not replace the document. Refresh only the display
+// attributes of leaf nodes, without a document transaction or an undo step.
+export function refreshImageSources(editor: Editor, fileDir: string) {
+  const { view } = editor;
+  if (!view.dom.querySelector("img")) return;
+  editor.state.doc.descendants((node, pos) => {
+    if (node.type.name !== "image") return;
+    const image = view.nodeDOM(pos);
+    if (!(image instanceof HTMLImageElement)) return;
+    const src = resolveImageSrc(node.attrs.src ?? "", fileDir);
+    if (image.getAttribute("src") !== src) image.setAttribute("src", src);
+  });
+}
 
 export function resolveImageSrc(src: string, fileDir: string): string {
   if (!src) return src;

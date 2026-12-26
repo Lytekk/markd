@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isPathInside } from "./path-scope";
+import { isPathInside, pathAfterRename } from "./path-scope";
 
 describe("isPathInside", () => {
   it("matches the path itself", () => {
@@ -34,5 +34,23 @@ describe("isPathInside", () => {
 
   it("tolerates a trailing separator on the root", () => {
     expect(isPathInside("/notes/a.md", "/notes/")).toBe(true);
+  });
+});
+
+describe("pathAfterRename", () => {
+  it.each([
+    ["\\\\?\\D:\\Old\\Sub\\TeSt.md", "d:/old", "D:\\New", "D:\\New\\Sub\\TeSt.md"],
+    ["D:/Old/a.md", "\\\\?\\d:\\Old", "d:/New", "d:/New/a.md"],
+    ["D:\\old\\a.md", "d:\\OLD\\a.md", "d:\\old\\b.md", "d:\\old\\b.md"],
+    ["D:\\Old\\A.md", "D:\\old", "D:\\OLD", "D:\\OLD\\A.md"],
+    ["D:\\old-ish\\a.md", "D:\\old", "D:\\new", null],
+    ["\\\\?\\UNC\\HOST\\share\\Old\\区\\A.md", "\\\\host\\Share\\Old", "\\\\host\\Share\\new", "\\\\host\\Share\\new\\区\\A.md"],
+    ["\\\\host\\share\\old\\a.md", "\\\\host\\Share\\Old", "\\\\host\\Share\\new", null],
+    ["/old/Sub\\name.md", "/old", "/new", "/new/Sub\\name.md"],
+    ["/old\\different/a.md", "/old", "/new", null],
+    ["/Old/a.md", "/old", "/new", null],
+    [null, "/old", "/new", null],
+  ])("maps %s relative to %s", (path, from, to, result) => {
+    expect(pathAfterRename(path, from!, to!)).toBe(result);
   });
 });

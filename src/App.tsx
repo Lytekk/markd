@@ -60,7 +60,8 @@ import {
   shouldPromptForDeletion,
 } from "@/lib/file-change";
 import { samePath } from "@/lib/path-identity";
-import { isPathInside } from "@/lib/path-scope";
+import { isPathInside, pathAfterRename } from "@/lib/path-scope";
+import { refreshImageSources } from "@/lib/resolved-image";
 import {
   saveOutcomeMessage,
   shouldRetrySupersededActiveSave,
@@ -154,7 +155,7 @@ export function App() {
   const { fullWidth, toggleFullWidth } = useFullWidth();
   const { lineNumbers, toggleLineNumbers } = useLineNumbers();
   const { zoom, zoomIn, zoomOut, resetZoom } = useZoom();
-  const { recentFiles, addRecentFile, removeRecentFile } = useRecentFiles();
+  const { recentFiles, addRecentFile, removeRecentFile, renameRecentFiles } = useRecentFiles();
   const fileTabs = useFileTabs();
   const fileState = useFileState(fileTabs);
 
@@ -188,6 +189,18 @@ export function App() {
     };
   }, [sidebarCollapsed]);
   const bufferLoadGuardRef = useRef(createLatestRequestGuard());
+  const pendingRename = useRef<{ from: string; to: string } | null>(null);
+  const isMoving = useCallback((path: string) => {
+    const move = pendingRename.current;
+    return !!move && (isPathInside(path, move.from) || isPathInside(path, move.to));
+  }, []);
+  const blockedByRename = useCallback(() => {
+    if (!pendingRename.current) return false;
+    void messageModal("A rename is in progress. Try again when it finishes.", {
+      title: "Rename in Progress", kind: "info",
+    });
+    return true;
+  }, []);
   // Stable mirrors let asynchronous callbacks and TipTap transactions operate
   // on the current buffer rather than a render-time closure.
   const fileTabsRef = useRef(fileTabs);
@@ -495,6 +508,16 @@ export function App() {
     setStatsBaseline(savedDoc ? computeDocumentTextStats(savedDoc) : null);
   }, [editor, fileState.savedContent, fileState.isDirty]);
 
+  // A parent move or Save As changes the base URL without a document load.
+  useEffect(() => {
+    if (!editor || !fileState.filePath) return;
+    const dir = parentPath(fileState.filePath);
+    if (dir !== fileDirRef.current) {
+      fileDirRef.current = dir;
+      refreshImageSources(editor, dir);
+    }
+  }, [editor, fileState.filePath]);
+
   // Track recent files when files are opened/saved
   useEffect(() => {
     if (fileState.filePath && fileState.fileName !== "Untitled") {
@@ -556,7 +579,7 @@ export function App() {
   const openLoadedFile = useCallback((name: string, path: string, content: string) => {
     const ft = fileTabsRef.current;
     const fs = fileStateRef.current;
-    if (isSaveAsPending(path)) return;
+    if (isSaveAsPending(path) || isMoving(path)) return;
     const existing = ft.getTabsSnapshot().find((tab) => samePath(tab.filePath, path));
     if (existing?.isHydrated) {
       const switched = ft.switchTab(existing.id);
@@ -566,7 +589,7 @@ export function App() {
     const { tab } = ft.openInTab(name, path, content);
     if (!tab.isHydrated) ft.hydrateTab(tab.id, content);
     void fs.handleOpenByPath(path, content);
-  }, []);
+  }, [isMoving]);
 
   // Startup owner: restore persisted tabs from disk, then open the file the OS
   // handed us (CLI argument / file association).
@@ -738,6 +761,7 @@ export function App() {
     let cancelled = false;
 
     const openPath = async (filePath: string) => {
+      if (isMoving(filePath)) return;
       const ft = fileTabsRef.current;
       const fs = fileStateRef.current;
       const request = bufferLoadGuardRef.current.begin();
@@ -806,7 +830,7 @@ export function App() {
     })();
 
     return () => { cancelled = true; unlisten?.(); };
-  }, [editor, openLoadedFile]);
+  }, [editor, isMoving, openLoadedFile]);
 
   const pendingModeScrollRef = useRef<{
     tabId: string;
@@ -1219,6 +1243,7 @@ export function App() {
       // click then snapshots that old buffer into the wrong tab. The request
       // guard also makes an older slow/UNC read inert after a newer selection.
       if (!target.isHydrated && target.filePath) {
+        if (isMoving(target.filePath)) return;
         try {
           const revision = fileTabsRef.current.getTabRevision(target.id);
           const content = await readFileByPath(target.filePath);
@@ -1260,10 +1285,11 @@ export function App() {
         if (el) el.scrollTop = switched.scrollTop;
       });
     },
-    [],
+    [isMoving],
   );
 
   const saveActiveTab = useCallback(async (saveAs = false): Promise<boolean> => {
+    if (blockedByRename()) return false;
     const ft = fileTabsRef.current;
     const fs = fileStateRef.current;
     const tabId = ft.getActiveTabId();
@@ -1340,7 +1366,7 @@ export function App() {
     } finally {
       if (activeSaveOwnerRef.current === owner) activeSaveOwnerRef.current = null;
     }
-  }, []);
+  }, [blockedByRename]);
   const saveActiveTabAs = useCallback(() => saveActiveTab(true), [saveActiveTab]);
 
   // The user's choice must apply to the bytes at prompt time. In particular
@@ -1356,12 +1382,13 @@ export function App() {
   }, []);
 
   const closeBlockedByWrite = useCallback((tabId?: string) => {
+    if (blockedByRename()) return true;
     if (!fileStateRef.current.hasPendingWrites(tabId)) return false;
     void messageModal("A save is still in progress. Close again after it finishes.", {
       title: "Save in Progress", kind: "info",
     });
     return true;
-  }, []);
+  }, [blockedByRename]);
 
   /** Ask before a reload throws away unsaved edits. True means go ahead. */
   const confirmDiscardForReload = useCallback(async (candidates: FileTab[]): Promise<boolean> => {
@@ -1392,6 +1419,7 @@ export function App() {
   const saveInactiveTab = useCallback(async (
     tab: FileTab, revision: number, stillRequested: () => boolean = () => true,
   ): Promise<boolean> => {
+    if (blockedByRename()) return false;
     const ft = fileTabsRef.current;
     const live = () => ft.getTabsSnapshot().find((t) => t.id === tab.id);
     const isCurrent = () => stillRequested() && ft.getActiveTabId() !== tab.id &&
@@ -1412,7 +1440,7 @@ export function App() {
       return false;
     }
     return isCurrent() && ft.markTabSaved(tab.id, { ...result.saved, expectedRevision: revision });
-  }, []);
+  }, [blockedByRename]);
 
   const handleCloseTab = useCallback(
     (tabId: string, options: CloseTabOptions = {}) => withAutoSavePaused(async () => {
@@ -1930,6 +1958,7 @@ export function App() {
             break;
           case "r":
             e.preventDefault();
+            if (blockedByRename()) break;
             if (e.shiftKey) {
               // Ctrl+Shift+R: reload all tabs from disk
               void withAutoSavePaused(async () => {
@@ -2109,6 +2138,7 @@ export function App() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
+    blockedByRename,
     saveActiveTab,
     saveActiveTabAs,
     confirmDiscardForReload,
@@ -2242,7 +2272,7 @@ export function App() {
     };
 
     async function check() {
-      if (cancelled) return;
+      if (cancelled || !samePath(fileStateRef.current.getCurrentState().filePath, filePath)) return;
       // Stop a due autosave before the asynchronous disk read. Otherwise local
       // dirty bytes can overwrite the external version while its prompt is
       // still being prepared.
@@ -2717,7 +2747,7 @@ export function App() {
         return;
       }
       const root = fileStateRef.current.getCurrentState().dirRoot;
-      if (!root) return;
+      if (!root || blockedByRename()) return;
       const showError = (msg: string) =>
         confirmModal({
           title: "File operation failed",
@@ -2761,19 +2791,42 @@ export function App() {
           if (next == null || next.trim() === entry.name) return;
           const finalName = entry.kind === "file" ? ensureMdExtension(next.trim()) : next.trim();
           const newPath = joinPath(parentPath(entry.path), finalName);
-          await renamePath(entry.path, newPath);
-          const liveFileState = fileStateRef.current.getCurrentState();
+          const fs = fileStateRef.current;
           const ft = fileTabsRef.current;
-          if (samePath(liveFileState.filePath, entry.path)) {
-            fileStateRef.current.updateActiveFilePath(newPath, finalName);
-            ft.updateTabPath(ft.getActiveTabId(), newPath, finalName);
-          } else {
-            const tab = ft.getTabsSnapshot().find((candidate) =>
-              samePath(candidate.filePath, entry.path)
-            );
-            if (tab) ft.updateTabPath(tab.id, newPath, finalName);
+          const prompts = fileChangePromptCoordinatorRef.current;
+          if (fs.hasPendingWrites() || prompts.isBusy() || pendingRename.current) {
+            await showError("Another file operation is in progress. Try renaming again when it finishes.");
+            return;
           }
-          await fileStateRef.current.refreshTree();
+          if (ft.getTabsSnapshot().some(tab =>
+            isPathInside(tab.filePath, newPath) && !isPathInside(tab.filePath, entry.path)
+          )) {
+            await showError("The destination is already open in another tab.");
+            return;
+          }
+          // Reserve both names until all owners have moved. A watcher may
+          // see a deletion before the native rename acknowledgement arrives.
+          const owner = Symbol("rename");
+          prompts.acquire(owner, () => {});
+          pendingRename.current = { from: entry.path, to: newPath };
+          const pause = fs.pauseAutoSave("all");
+          bufferLoadGuardRef.current.invalidate();
+          try {
+            await renamePath(entry.path, newPath);
+            const live = fs.getCurrentState();
+            const moved = pathAfterRename(live.filePath, entry.path, newPath);
+            if (moved) {
+              fs.updateActiveFilePath(moved, samePath(live.filePath, entry.path) ? finalName : live.fileName);
+            }
+            ft.applyRename(entry.path, newPath, finalName);
+            renameRecentFiles(entry.path, newPath, finalName);
+          } finally {
+            bufferLoadGuardRef.current.invalidate();
+            pendingRename.current = null;
+            prompts.release(owner);
+            fs.resumeAutoSave(pause, "unchanged");
+          }
+          await fs.refreshTree();
         } else if (action === "delete" && entry) {
           const choice = await confirmModal({
             title: "Delete",
@@ -2805,7 +2858,7 @@ export function App() {
         await showError(e instanceof Error ? e.message : String(e));
       }
     },
-    [handleFileSelectWithTabs],
+    [handleFileSelectWithTabs, blockedByRename, renameRecentFiles],
   );
 
   const handleCloseFindReplace = useCallback(() => {

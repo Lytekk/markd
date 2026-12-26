@@ -35,7 +35,8 @@ interface ScheduledSave {
 
 export interface AutoSavePause {
   id: symbol;
-  filePath: string | null;
+  // undefined covers tab switches during a filesystem rename.
+  filePath: string | null | undefined;
 }
 
 export interface FileState {
@@ -86,7 +87,7 @@ export function useFileState(tabs?: TabOwners) {
   const contentRevisionRef = useRef(0);
   const scheduledSave = useRef<ScheduledSave | null>(null);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const autoSavePausesRef = useRef(new Map<symbol, string | null>());
+  const autoSavePausesRef = useRef(new Map<symbol, AutoSavePause["filePath"]>());
   const scheduleAutoSaveRef = useRef<(revision: number, filePath: string | null, attempt?: number) => void>(
     () => {},
   );
@@ -102,7 +103,7 @@ export function useFileState(tabs?: TabOwners) {
   }, [stopTimer]);
   const isAutoSavePaused = useCallback((filePath: string | null) => {
     for (const pausedPath of autoSavePausesRef.current.values()) {
-      if (pausedPath === filePath) return true;
+      if (pausedPath === undefined || pausedPath === filePath) return true;
     }
     return false;
   }, []);
@@ -238,8 +239,8 @@ export function useFileState(tabs?: TabOwners) {
   );
   scheduleAutoSaveRef.current = scheduleAutoSave;
 
-  const pauseAutoSave = useCallback((): AutoSavePause => {
-    const pause = { id: Symbol("autosave-pause"), filePath: stateRef.current.filePath };
+  const pauseAutoSave = useCallback((scope: "active" | "all" = "active"): AutoSavePause => {
+    const pause = { id: Symbol("autosave-pause"), filePath: scope === "all" ? undefined : stateRef.current.filePath };
     autoSavePausesRef.current.set(pause.id, pause.filePath);
     stopTimer();
     return pause;
@@ -249,7 +250,7 @@ export function useFileState(tabs?: TabOwners) {
     (pause: AutoSavePause, mode: "restart" | "unchanged" = "restart") => {
       if (!autoSavePausesRef.current.delete(pause.id)) return;
       const current = stateRef.current;
-      if (!current.isDirty || current.filePath !== pause.filePath) return;
+      if (!current.isDirty || (pause.filePath !== undefined && current.filePath !== pause.filePath)) return;
       if (mode === "unchanged") {
         const plan = scheduledSave.current;
         if (plan && plan.filePath === current.filePath && plan.revision === contentRevisionRef.current) {
