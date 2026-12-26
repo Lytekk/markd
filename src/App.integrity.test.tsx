@@ -197,6 +197,82 @@ async function click(label: string) {
   await act(async () => { fireEvent.click(button); });
 }
 
+describe("application shortcuts with editor focus", () => {
+  const richKey = async (key: string, keyCode: number, extra: KeyboardEventInit = {}) => {
+    const view = editor().view;
+    await act(async () => {
+      view.focus();
+      fireEvent.keyDown(view.dom, { key, keyCode, ctrlKey: true, ...extra });
+    });
+  };
+
+  it("cycles tabs from Source without replacing either selection with spaces", async () => {
+    await start("first");
+    disk.set(B, "second");
+    await open(B);
+    source().select();
+    await key("Tab");
+    expect(active().title).toBe(A);
+    source().select();
+    await key("Tab", true);
+    expect(active().title).toBe(B);
+    expect(source().value).toBe("second");
+    expect(tabs().some(tab => tab.classList.contains("dirty"))).toBe(false);
+    await key("s");
+    await key("w");
+    expect(source().value).toBe("first");
+    await open(B);
+    expect(source().value).toBe("second");
+    expect(writes).toHaveLength(0);
+    source().setSelectionRange(0, 0);
+    fireEvent.keyDown(source(), { key: "Tab" });
+    expect(source().value).toBe("  second");
+  });
+
+  it("saves the unformatted selection under a new name with Ctrl+Shift+S", async () => {
+    await start("select me");
+    await key("/");
+    await act(async () => { editor().commands.selectAll(); });
+    picker = B;
+    await richKey("S", 83, { shiftKey: true });
+    await waitFor(() => expect(active().title).toBe(B));
+    expect(disk.get(B)).toBe("select me");
+    expect(disk.get(A)).toBe("select me");
+    await key("w");
+    await open(B);
+    await key("/");
+    expect(source().value).toBe("select me");
+  });
+
+  it("keeps the tab switcher separate from Rich inline code", async () => {
+    await start("first");
+    disk.set(B, "second");
+    await open(B);
+    await key("/");
+    await act(async () => { editor().commands.selectAll(); });
+    await richKey("e", 69, { shiftKey: true });
+    const dialog = await screen.findByRole("dialog");
+    expect(editor().getHTML()).toBe("<p>second</p>");
+    expect(active()).not.toHaveClass("dirty");
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await richKey("e", 69);
+    expect(editor().getHTML()).toBe("<p><code>second</code></p>");
+  });
+
+  it("keeps Rich paragraph formatting separate from zoom reset", async () => {
+    await start("# Title");
+    await key("/");
+    await key("=");
+    const zoom = localStorage.getItem("markd-zoom");
+    expect(zoom).toBe("110");
+    await richKey("0", 48, { altKey: true });
+    expect(editor().getHTML()).toBe("<p>Title</p>");
+    expect(localStorage.getItem("markd-zoom")).toBe(zoom);
+    await key("0");
+    expect(localStorage.getItem("markd-zoom")).toBe("100");
+  });
+});
+
 describe("document ownership through the application", () => {
   it("restores a deliberately emptied neighbor, including undo, then saves and reopens zero bytes", async () => {
     await start("original");

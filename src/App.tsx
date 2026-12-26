@@ -309,6 +309,15 @@ export function App() {
       }, REVERT_CHECK_MS);
     },
     editorProps: {
+      // Claim these before TipTap's keymaps. Returning true skips the
+      // editor command but still bubbles to the app's window listener.
+      // Shift+S strikes text, Shift+E can fall through to inline code,
+      // and physical Ctrl+H on macOS can delete the selection.
+      handleKeyDown: (_view, event) => {
+        if (!(event.ctrlKey || event.metaKey) || event.altKey) return false;
+        const key = event.key.toLowerCase();
+        return key === "h" || (event.shiftKey && (key === "s" || key === "e"));
+      },
       // Keep the caret line comfortably off the viewport edges (a bit of scroll
       // room — thin lines especially) instead of jamming against top/bottom.
       scrollThreshold: 120,
@@ -1908,7 +1917,7 @@ export function App() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isModalOpen()) return;
-      if (e.ctrlKey || e.metaKey) {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         if (e.key === "F3") {
           e.preventDefault();
           // Ctrl+F3: search the selection / word under the caret — from the
@@ -2102,9 +2111,7 @@ export function App() {
             void handleEditLink();
             break;
           case "e":
-            // Ctrl+Shift+E: quick-switch tabs. Bare Ctrl+E stays TipTap's inline
-            // code (Mod-e) — only the Shift variant opens the switcher, and PM has
-            // no Mod-Shift-e binding so there's no double-fire. No-op for 1 tab.
+            // Only Shift opens the switcher. Bare Ctrl+E formats inline code.
             if (e.shiftKey) {
               if (fileTabsRef.current.tabs.length <= 1) break;
               e.preventDefault();
@@ -2121,7 +2128,7 @@ export function App() {
         }
       }
 
-      if (e.altKey && !e.ctrlKey) {
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
         if (e.key === "1") {
           e.preventDefault();
           setSidebarTab("files");

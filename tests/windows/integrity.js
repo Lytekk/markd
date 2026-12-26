@@ -34,6 +34,16 @@
     await pause(100);
   }
 
+  // Dispatch through the actual focus surface before reaching the window.
+  // Window-only events bypass TipTap and the Source textarea key handlers.
+  async function press(element, key, options = {}) {
+    element.focus({ preventScroll: true });
+    element.dispatchEvent(new KeyboardEvent("keydown", {
+      key, bubbles: true, cancelable: true, ...options,
+    }));
+    await pause(100);
+  }
+
   async function input(el, value) {
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, value);
     el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
@@ -195,6 +205,31 @@
       expect(source().value, id === 41 ? "draft A" : "draft B", "reopened moved child");
     }
     expect(prompt(), "", "no stale deletion or change prompt");
+
+    const mod = { ctrlKey: true };
+    const shifted = { ...mod, shiftKey: true };
+    source().select();
+    await press(source(), "Tab", mod);
+    expect(source().value, "draft A", "cycle to next tab");
+    source().select();
+    await press(source(), "Tab", shifted);
+    expect(source().value, "draft B", "cycle retains selection contents");
+    expect(!!q(".markd-tab.dirty"), false, "cycle left both tabs clean");
+    await mode(false);
+    const rich = q("#write");
+    rich.editor.commands.selectAll();
+    await press(rich, "E", { ...shifted, keyCode: 69 });
+    await wait(() => q('[role="dialog"] input'), "tab switcher");
+    expect(dirty(), false, "switcher did not apply code");
+    await press(q('[role="dialog"] input'), "Escape");
+    rich.editor.commands.selectAll();
+    await call(46, "choose");
+    await press(rich, "S", { ...shifted, keyCode: 83 });
+    await saved(46, "draft B");
+    await shortcut("w");
+    await open(46);
+    await mode(true);
+    expect(source().value, "draft B", "Save As did not strike text");
 
     await open(10, "old contents");
     await mode(true);

@@ -135,7 +135,7 @@ export function SourceEditor({
         }
         return;
       }
-      if (e.key === "Tab") {
+      if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         const textarea = e.currentTarget;
         const start = textarea.selectionStart;
